@@ -9,6 +9,9 @@ import type {
   DashboardStats,
   OperatorMachineAssignment,
   OperatorMachineAssignmentCreateData,
+  AppSettings,
+  SettingsUpdatePayload,
+  EffectiveTimeoutResponse,
 } from '../types';
 
 const getApiBaseUrl = (): string => {
@@ -19,9 +22,21 @@ const API_BASE_URL = getApiBaseUrl();
 const TOKEN_KEY = 'foodie_jwt_token_v1';
 
 export const tokenStorage = {
-  get: (): string | null => localStorage.getItem(TOKEN_KEY),
-  set: (token: string): void => localStorage.setItem(TOKEN_KEY, token),
-  clear: (): void => localStorage.removeItem(TOKEN_KEY),
+  get: (): string | null => localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY),
+  isPersistent: (): boolean => Boolean(localStorage.getItem(TOKEN_KEY)),
+  set: (token: string, persist: boolean = true): void => {
+    if (persist) {
+      localStorage.setItem(TOKEN_KEY, token);
+      sessionStorage.removeItem(TOKEN_KEY);
+    } else {
+      sessionStorage.setItem(TOKEN_KEY, token);
+      localStorage.removeItem(TOKEN_KEY);
+    }
+  },
+  clear: (): void => {
+    localStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(TOKEN_KEY);
+  },
 };
 
 async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
@@ -31,7 +46,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     ...(options.headers as Record<string, string>),
   };
 
-  if (token) {
+  if (token && !headers['Authorization']) {
     headers['Authorization'] = `Bearer ${token}`;
   }
 
@@ -85,7 +100,16 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
         tokenStorage.clear();
         try {
           localStorage.removeItem('foodie_auth_user_v4');
+          sessionStorage.removeItem('foodie_auth_user_v4');
           localStorage.removeItem('foodie_auth_user');
+          const detailText = typeof data?.detail === 'string' ? data.detail.toLowerCase() : '';
+          if (detailText.includes('inactivity') || detailText.includes('expired')) {
+            sessionStorage.setItem('foodie_session_expired', 'true');
+            sessionStorage.removeItem('foodie_signed_out');
+            if (typeof window !== 'undefined' && !window.location.pathname.includes('/login')) {
+              sessionStorage.setItem('foodie_redirect_after_login', window.location.pathname + window.location.search);
+            }
+          }
         } catch {}
         if (typeof window !== 'undefined' && !window.location.pathname.includes('/login')) {
           const isExpired = sessionStorage.getItem('foodie_session_expired') === 'true';
@@ -135,18 +159,105 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 // ----------------------------------------------------------------------------
 // AUTHENTICATION API (JWT Based)
 // ----------------------------------------------------------------------------
+export interface LoginResponseData {
+  token?: string | null;
+  user?: User | null;
+  must_change_password: boolean;
+  requires_2fa: boolean;
+  requires_2fa_setup?: boolean;
+  temp_token?: string | null;
+  device_trust_token?: string | null;
+}
+
+export interface SetInitialPasswordResponse {
+  success: boolean;
+  token?: string | null;
+  requires_2fa?: boolean;
+  requires_2fa_setup?: boolean;
+  temp_token?: string | null;
+  message: string;
+}
+
 export const authApi = {
-  login: async (email: string, password: string): Promise<{ token: string; user: User }> => {
-    const res = await request<{ token: string; user: User }>('/auth/login', {
+  login: async (
+    email: string,
+    password: string,
+    trust_device_token?: string,
+    persist: boolean = true
+  ): Promise<LoginResponseData> => {
+    const res = await request<LoginResponseData>('/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ email, password, trust_device_token }),
     });
-    tokenStorage.set(res.token);
+    // Only persist token in storage if login is fully completed
+    if (res.token && !res.must_change_password && !res.requires_2fa && !res.requires_2fa_setup) {
+      tokenStorage.set(res.token, persist);
+    }
+    return res;
+  },
+
+  setInitialPassword: async (
+    new_password: string,
+    confirm_password: string,
+    persist: boolean = true
+  ): Promise<SetInitialPasswordResponse> => {
+    const res = await request<SetInitialPasswordResponse>('/auth/set-initial-password', {
+      method: 'POST',
+      body: JSON.stringify({ new_password, confirm_password }),
+    });
+    if (res.token) {
+      tokenStorage.set(res.token, persist);
+    }
+    return res;
+  },
+
+  get2FASetup: async (token?: string): Promise<{ secret_key: string; qr_code: string }> => {
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return request<{ secret_key: string; qr_code: string }>('/auth/2fa/setup', {
+      method: 'GET',
+      headers,
+    });
+  },
+
+  verify2FASetup: async (code: string, token?: string): Promise<{ success: boolean; message: string; device_trust_token?: string | null }> => {
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return request<{ success: boolean; message: string; device_trust_token?: string | null }>('/auth/2fa/verify-setup', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code }),
+    });
+  },
+
+  verify2FALogin: async (
+    temp_token: string,
+    code: string,
+    trust_device: boolean = false,
+    persist: boolean = true
+  ): Promise<LoginResponseData> => {
+    const res = await request<LoginResponseData>('/auth/2fa/verify-login', {
+      method: 'POST',
+      body: JSON.stringify({ temp_token, code, trust_device }),
+    });
+    if (res.token) {
+      tokenStorage.set(res.token, persist);
+    }
     return res;
   },
 
   getMe: async (): Promise<User> => {
     return request<User>('/auth/me');
+  },
+
+  heartbeat: async (): Promise<{ ok: boolean; effective_timeout_minutes: number }> => {
+    return request<{ ok: boolean; effective_timeout_minutes: number }>('/auth/heartbeat', {
+      method: 'POST',
+    });
   },
 
   forgotPassword: async (email: string): Promise<{ success: boolean; message: string; email: string; expires_in_minutes: number; reset_url?: string }> => {
@@ -175,6 +286,7 @@ export const authApi = {
     tokenStorage.clear();
     try {
       localStorage.removeItem('foodie_auth_user_v4');
+      sessionStorage.removeItem('foodie_auth_user_v4');
       localStorage.removeItem('foodie_auth_user');
     } catch {}
 
@@ -182,6 +294,7 @@ export const authApi = {
       try {
         await request<any>('/auth/logout', {
           method: 'POST',
+          keepalive: true,
           headers: {
             Authorization: `Bearer ${departingToken}`,
           },
@@ -415,4 +528,22 @@ export const dashboardApi = {
     return await request<DashboardStats>('/dashboard/stats');
   },
 };
+
+export const settingsApi = {
+  get: async (): Promise<AppSettings> => {
+    return await request<AppSettings>('/settings');
+  },
+
+  update: async (data: SettingsUpdatePayload): Promise<AppSettings> => {
+    return await request<AppSettings>('/settings', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  },
+
+  getEffectiveTimeout: async (): Promise<EffectiveTimeoutResponse> => {
+    return await request<EffectiveTimeoutResponse>('/settings/effective-timeout');
+  },
+};
+
 

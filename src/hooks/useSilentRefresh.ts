@@ -24,6 +24,17 @@ export function useSilentRefresh(
       return;
     }
 
+    // Pause background polling after 60s of user inactivity so server-side idle timeout can fire accurately
+    try {
+      const lastActiveStr = localStorage.getItem('foodie_last_active_time');
+      if (lastActiveStr) {
+        const lastActive = Number(lastActiveStr);
+        if (!Number.isNaN(lastActive) && Date.now() - lastActive >= 60000) {
+          return;
+        }
+      }
+    } catch {}
+
     try {
       isRefreshingRef.current = true;
       setIsRefreshing(true);

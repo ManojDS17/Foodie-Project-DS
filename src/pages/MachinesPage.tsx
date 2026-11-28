@@ -43,8 +43,9 @@ export const MachinesPage: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<string>('All');
   const [clientFilter, setClientFilter] = useState<string>('All clients');
   const [locationFilter, setLocationFilter] = useState<string>('All locations');
-  const [showMoreFilters] = useState<boolean>(false);
+  const [showMoreFilters, setShowMoreFilters] = useState<boolean>(false);
   const [modelFilter, setModelFilter] = useState<string>('All');
+  const [connectivityFilter, setConnectivityFilter] = useState<string>('All');
 
   // Pagination State
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -217,6 +218,9 @@ export const MachinesPage: React.FC = () => {
       if (machine.lease_location_label && machine.lease_location_label.trim()) {
         return machine.lease_location_label.trim();
       }
+      if (machine.location_label && machine.location_label.trim()) {
+        return machine.location_label.trim();
+      }
       return '—';
     }
     if (machine.location_label && machine.location_label.trim()) {
@@ -231,7 +235,8 @@ export const MachinesPage: React.FC = () => {
     machines.forEach((m) => {
       const isAssigned = Boolean(m.organization_id);
       if (isAssigned) {
-        if (m.lease_location_label?.trim()) locSet.add(m.lease_location_label.trim());
+        const assignedLoc = (m.lease_location_label || m.location_label || '').trim();
+        if (assignedLoc) locSet.add(assignedLoc);
       } else if (isOem) {
         if (m.location_label?.trim()) locSet.add(m.location_label.trim());
       }
@@ -247,10 +252,12 @@ export const MachinesPage: React.FC = () => {
       const code = (machine.machine_code || '').toLowerCase();
       const serial = (machine.serial_number || '').toLowerCase();
       const model = (machine.model || '').toLowerCase();
-      const client = (machine.company_name || '').toLowerCase();
+      const client = (machine.company_name || 'Unassigned').toLowerCase();
       const location = (machine.location_label || '').toLowerCase();
       const leaseLocation = (machine.lease_location_label || '').toLowerCase();
       const site = (machine.site_name || '').toLowerCase();
+      const opStatus = (machine.operational_status || 'Idle').toLowerCase();
+      const connStatus = (machine.connectivity_status || 'Offline').toLowerCase();
 
       const matchesSearch =
         !q ||
@@ -260,11 +267,11 @@ export const MachinesPage: React.FC = () => {
         client.includes(q) ||
         location.includes(q) ||
         leaseLocation.includes(q) ||
-        site.includes(q);
+        site.includes(q) ||
+        opStatus.includes(q) ||
+        connStatus.includes(q);
 
       // 2. Status Filter
-      const opStatus = (machine.operational_status || 'Idle').toLowerCase();
-      const connStatus = (machine.connectivity_status || 'Offline').toLowerCase();
       const matchesStatus =
         statusFilter === 'All' ||
         opStatus === statusFilter.toLowerCase() ||
@@ -273,13 +280,15 @@ export const MachinesPage: React.FC = () => {
       // 3. Client Filter
       const matchesClient =
         clientFilter === 'All clients' ||
-        (machine.company_name &&
-          machine.company_name.toLowerCase() === clientFilter.toLowerCase()) ||
-        machine.organization_id === clientFilter;
+        (clientFilter === 'UNASSIGNED'
+          ? !machine.organization_id
+          : (machine.company_name &&
+              machine.company_name.toLowerCase() === clientFilter.toLowerCase()) ||
+            machine.organization_id === clientFilter);
 
       // 4. Site / Location Filter (Site wise)
       const effectiveLoc = Boolean(machine.organization_id)
-        ? (machine.lease_location_label || '').toLowerCase()
+        ? (machine.lease_location_label || machine.location_label || '').toLowerCase()
         : isOem
         ? (machine.location_label || '').toLowerCase()
         : '';
@@ -287,17 +296,22 @@ export const MachinesPage: React.FC = () => {
         locationFilter === 'All locations' ||
         effectiveLoc.includes(locationFilter.toLowerCase());
 
-      // 5. Model Filter
+      // 5. Model & Connectivity Filters
       const matchesModel =
         modelFilter === 'All' ||
         machine.model.toLowerCase() === modelFilter.toLowerCase();
+
+      const matchesConnectivity =
+        connectivityFilter === 'All' ||
+        connStatus === connectivityFilter.toLowerCase();
 
       return (
         matchesSearch &&
         matchesStatus &&
         matchesClient &&
         matchesLocation &&
-        matchesModel
+        matchesModel &&
+        matchesConnectivity
       );
     }).sort((a, b) => {
       const dateA = new Date(a.created_at || '').getTime() || 0;
@@ -312,6 +326,8 @@ export const MachinesPage: React.FC = () => {
     clientFilter,
     locationFilter,
     modelFilter,
+    connectivityFilter,
+    isOem,
   ]);
 
   // Pagination Slice
@@ -530,13 +546,16 @@ export const MachinesPage: React.FC = () => {
                 setSearchQuery(e.target.value);
                 setCurrentPage(1);
               }}
-              placeholder="Search serial number, client or model"
+              placeholder="Search serial, client, model, location or status"
               className="w-full pl-9 pr-3.5 py-2 rounded-lg border border-border-default bg-surface-muted text-foreground placeholder:text-foreground-subtle text-xs focus:outline-none focus:border-foreground focus:bg-white transition-all"
             />
             {searchQuery && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
+                onClick={() => {
+                  setSearchQuery('');
+                  setCurrentPage(1);
+                }}
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-foreground-subtle hover:text-foreground cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
@@ -577,6 +596,7 @@ export const MachinesPage: React.FC = () => {
                   className="px-2.5 py-1.5 rounded-lg border border-border-default bg-white text-foreground font-semibold text-xs cursor-pointer focus:outline-none focus:border-foreground max-w-[180px] truncate"
                 >
                   <option value="All clients">All clients</option>
+                  <option value="UNASSIGNED">Unassigned</option>
                   {organizations.map((org) => (
                     <option key={org.id} value={org.company_name}>
                       {org.company_name}
@@ -607,21 +627,50 @@ export const MachinesPage: React.FC = () => {
             </div>
 
             {/* More filters Button */}
-            <div
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-default bg-white text-foreground text-xs font-semibold shadow-2xs cursor-default select-none"
+            <button
+              type="button"
+              onClick={() => setShowMoreFilters((prev) => !prev)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold shadow-2xs cursor-pointer select-none transition-colors ${
+                showMoreFilters || modelFilter !== 'All' || connectivityFilter !== 'All'
+                  ? 'border-foreground bg-surface-muted text-foreground'
+                  : 'border-border-default bg-white text-foreground hover:bg-surface-muted'
+              }`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5 text-foreground" />
               <span>More filters</span>
-            </div>
+            </button>
           </div>
         </div>
 
         {/* Expandable More Filters Row */}
         {showMoreFilters && (
           <div className="pt-3 border-t border-surface-hover flex flex-wrap items-center gap-4 text-xs animate-in slide-in-from-top-2 duration-200">
-            <div className="flex items-center gap-2">
-              <span className="text-foreground-muted font-medium">Model filter:</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-foreground-muted font-medium">Connectivity:</span>
               <div className="flex items-center gap-1.5">
+                {['All', 'Online', 'Offline'].map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => {
+                      setConnectivityFilter(c);
+                      setCurrentPage(1);
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all cursor-pointer ${
+                      connectivityFilter === c
+                        ? 'bg-primary text-white'
+                        : 'bg-surface-hover text-foreground-body hover:bg-border-default'
+                    }`}
+                  >
+                    {c}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-foreground-muted font-medium">Model filter:</span>
+              <div className="flex items-center gap-1.5 flex-wrap">
                 {['All', 'Foodie F25', 'Foodie F100', 'Foodie F500', 'Foodie F1000'].map((m) => (
                   <button
                     key={m}
@@ -645,16 +694,18 @@ export const MachinesPage: React.FC = () => {
             {(searchQuery ||
               statusFilter !== 'All' ||
               clientFilter !== 'All clients' ||
-              locationFilter !== 'All states' ||
-              modelFilter !== 'All') && (
+              locationFilter !== 'All locations' ||
+              modelFilter !== 'All' ||
+              connectivityFilter !== 'All') && (
               <button
                 type="button"
                 onClick={() => {
                   setSearchQuery('');
                   setStatusFilter('All');
                   setClientFilter('All clients');
-                  setLocationFilter('All states');
+                  setLocationFilter('All locations');
                   setModelFilter('All');
+                  setConnectivityFilter('All');
                   setCurrentPage(1);
                 }}
                 className="text-xs text-primary font-semibold hover:underline cursor-pointer ml-auto"

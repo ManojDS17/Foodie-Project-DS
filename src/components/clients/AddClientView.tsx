@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Building2,
   AlertCircle,
@@ -13,6 +13,7 @@ import { orgsApi, machinesApi, usersApi } from '../../services/api';
 import { Button } from '../common/ui';
 import type { Organization, Machine, User } from '../../types';
 import { AssignMachinesSection, type AssignMachineRow, calculateOneYearLeaseEndDate } from './AssignMachinesSection';
+import { getLocalTodayISO, validateWebsiteUrl } from '../../utils/validators';
 
 export const sanitizePhoneNumber = (val: string): string => {
   if (!val) return '';
@@ -132,7 +133,7 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
   const [shippingAddress, setShippingAddress] = useState('');
 
   // Section 3: Machine assignments
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getLocalTodayISO();
   const [machineRows, setMachineRows] = useState<MachineRow[]>([
     {
       machine_id: '',
@@ -146,6 +147,13 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
   const [isLoadingMachines, setIsLoadingMachines] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const topRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (error) {
+      topRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [error]);
 
   // Duplicate & Checksum ABN validation
   const cleanTaxDigits = taxId.replace(/\D/g, '');
@@ -201,7 +209,7 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
   }, []);
 
   const handleAddMachineRow = () => {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalTodayISO();
     setMachineRows((prev) => [
       ...prev,
       {
@@ -214,7 +222,7 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
   };
 
   const handleRemoveMachineRow = (index: number) => {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalTodayISO();
     if (machineRows.length === 1) {
       setMachineRows([
         {
@@ -299,6 +307,21 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
       setError('Please enter the billing address.');
       return;
     }
+    if (billingAddress.trim().length > 250) {
+      setError('Billing address cannot exceed 250 characters.');
+      return;
+    }
+    if (shippingAddress.trim().length > 250) {
+      setError('Shipping address cannot exceed 250 characters.');
+      return;
+    }
+    if (website.trim()) {
+      const websiteErr = validateWebsiteUrl(website);
+      if (websiteErr) {
+        setError(websiteErr);
+        return;
+      }
+    }
     if (taxId.trim()) {
       const abnDigits = taxId.replace(/\D/g, '');
       if (abnDigits.length !== 11) {
@@ -351,10 +374,15 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
       return;
     }
 
+    const todayLocal = getLocalTodayISO();
     for (let i = 0; i < machineRows.length; i++) {
       const row = machineRows[i];
-      if (row.machine_id.trim() && row.lease_start_date && row.lease_end_date) {
-        if (row.lease_end_date < row.lease_start_date) {
+      if (row.machine_id.trim()) {
+        if (row.lease_start_date && row.lease_start_date < todayLocal) {
+          setError(`Row #${i + 1}: Lease start date cannot be in the past.`);
+          return;
+        }
+        if (row.lease_start_date && row.lease_end_date && row.lease_end_date < row.lease_start_date) {
           setError(`Row #${i + 1}: Lease end date cannot be earlier than lease start date.`);
           return;
         }
@@ -416,7 +444,7 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
   };
 
   return (
-    <div className="flex flex-col gap-6 max-w-[1400px] mx-auto select-none pb-12">
+    <div ref={topRef} className="flex flex-col gap-6 max-w-[1400px] mx-auto select-none pb-12">
       {/* 1. Breadcrumbs */}
       <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs text-foreground-muted pt-1">
         <button
@@ -838,7 +866,11 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
               <input
                 type="text"
                 value={website}
-                onChange={(e) => setWebsite(e.target.value)}
+                onChange={(e) => {
+                  setWebsite(e.target.value);
+                  if (error) setError(null);
+                }}
+                maxLength={200}
                 placeholder="e.g. https://company.com"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs font-medium"
               />
@@ -858,6 +890,7 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
                     setBillingAddress(e.target.value);
                     if (error) setError(null);
                   }}
+                  maxLength={250}
                   placeholder="e.g. Railway Ave, Mount Isa QLD 4825"
                   className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs"
                   required
@@ -872,7 +905,11 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
                 <input
                   type="text"
                   value={shippingAddress}
-                  onChange={(e) => setShippingAddress(e.target.value)}
+                  onChange={(e) => {
+                    setShippingAddress(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  maxLength={250}
                   placeholder="Leave blank or write 'Same as billing'"
                   className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs"
                 />

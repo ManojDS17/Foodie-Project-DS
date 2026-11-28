@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Cpu,
@@ -47,7 +47,7 @@ export const EditMachineView: React.FC<EditMachineViewProps> = ({
     model: getModelCode(machine.model),
     version: machine.hardware_version || '',
     capacity: machine.capacity || '',
-    location: machine.location_label || '',
+    location: machine.lease_location_label || machine.location_label || '',
     location_description: machine.location_description || '',
     plc_software_version: machine.plc_software_version || '',
     energy_meter_model: machine.energy_meter_model || '',
@@ -61,6 +61,13 @@ export const EditMachineView: React.FC<EditMachineViewProps> = ({
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const topRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (error) {
+      topRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [error]);
 
   useEffect(() => {
     machinesApi
@@ -97,7 +104,7 @@ export const EditMachineView: React.FC<EditMachineViewProps> = ({
       model: resolvedCode,
       version: machine.hardware_version || '',
       capacity: machine.capacity || matched?.capacity || '',
-      location: machine.location_label || '',
+      location: machine.lease_location_label || machine.location_label || '',
       location_description: machine.location_description || '',
       plc_software_version: machine.plc_software_version || '',
       energy_meter_model: machine.energy_meter_model || '',
@@ -191,7 +198,7 @@ export const EditMachineView: React.FC<EditMachineViewProps> = ({
   const descError = validateLocationDescription(formData.location_description);
 
   return (
-    <div className="flex flex-col gap-6 max-w-[1400px] mx-auto select-none pb-12">
+    <div ref={topRef} className="flex flex-col gap-6 max-w-[1400px] mx-auto select-none pb-12">
       {/* 1. Breadcrumbs */}
       <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs text-foreground-muted pt-1">
         <button

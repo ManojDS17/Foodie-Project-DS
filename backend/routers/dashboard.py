@@ -74,18 +74,19 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
             clients_this_month = cur.fetchone()[0]
 
         # 2. Machines Metrics
+        active_op_window = "(mato.start_date IS NULL OR CURRENT_DATE >= mato.start_date) AND (mato.end_date IS NULL OR CURRENT_DATE <= mato.end_date)"
         if is_client:
             if current_user.get("role") == "OPERATOR":
-                cur.execute("""
+                cur.execute(f"""
                     SELECT COUNT(*) FROM machines m
-                    JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active'
+                    JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active' AND {active_op_window}
                     WHERE m.is_deleted IS NOT TRUE;
                 """, (current_user.get("id"),))
                 total_machines = cur.fetchone()[0]
 
-                cur.execute("""
+                cur.execute(f"""
                     SELECT COUNT(*) FROM machines m
-                    JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active'
+                    JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active' AND {active_op_window}
                     WHERE m.is_deleted IS NOT TRUE AND LOWER(COALESCE(m.connectivity_status, 'offline')) = 'online';
                 """, (current_user.get("id"),))
                 online_machines = cur.fetchone()[0]
@@ -104,7 +105,7 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
 
         offline_machines = max(total_machines - online_machines, 0)
 
-        # 3. Telemetry Today (Safely query if table exists, otherwise calculate from fleet)
+        # 3. Telemetry Today (Safely query if table exists, scoped strictly by tenant/operator)
         energy_today = 0.0
         waste_today = 0.0
         compost_today = 0.0
@@ -113,14 +114,25 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
         cur.execute("SELECT to_regclass('public.machine_telemetry_daily');")
         has_telemetry = cur.fetchone()[0] is not None
         if has_telemetry:
-            if is_client:
+            if is_client and current_user.get("role") == "OPERATOR":
+                cur.execute(f"""
+                    SELECT 
+                        COALESCE(SUM(t.energy_kwh), 0),
+                        COALESCE(SUM(t.waste_intake_kg), 0),
+                        COALESCE(SUM(t.compost_produced_kg), 0)
+                    FROM machine_telemetry_daily t
+                    JOIN machines m ON t.machine_id = m.id AND m.is_deleted IS NOT TRUE
+                    JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active' AND {active_op_window}
+                    WHERE t.date = CURRENT_DATE;
+                """, (current_user.get("id"),))
+            elif is_client:
                 cur.execute("""
                     SELECT 
                         COALESCE(SUM(t.energy_kwh), 0),
                         COALESCE(SUM(t.waste_intake_kg), 0),
                         COALESCE(SUM(t.compost_produced_kg), 0)
                     FROM machine_telemetry_daily t
-                    JOIN machines m ON t.machine_id = m.id
+                    JOIN machines m ON t.machine_id = m.id AND m.is_deleted IS NOT TRUE
                     WHERE t.date = CURRENT_DATE AND m.organization_id = %s;
                 """, (client_org_id,))
             else:
@@ -137,20 +149,61 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
             waste_today = float(row[1]) if row and row[1] is not None else 0.0
             compost_today = float(row[2]) if row and row[2] is not None else 0.0
 
-            cur.execute("""
-                SELECT 
-                    d.date::text, 
-                    TO_CHAR(d.date, 'FMDD Mon') AS display_date,
-                    TO_CHAR(d.date, 'FMDD Mon YYYY') AS full_date,
-                    COALESCE(SUM(t.energy_kwh), 0) AS total_kwh
-                FROM (
-                    SELECT CURRENT_DATE - i AS date
-                    FROM generate_series(13, 0, -1) AS i
-                ) d
-                LEFT JOIN machine_telemetry_daily t ON d.date = t.date
-                GROUP BY d.date
-                ORDER BY d.date ASC;
-            """)
+            if is_client and current_user.get("role") == "OPERATOR":
+                cur.execute(f"""
+                    SELECT 
+                        d.date::text, 
+                        TO_CHAR(d.date, 'FMDD Mon') AS display_date,
+                        TO_CHAR(d.date, 'FMDD Mon YYYY') AS full_date,
+                        COALESCE(SUM(t.energy_kwh), 0) AS total_kwh
+                    FROM (
+                        SELECT CURRENT_DATE - i AS date
+                        FROM generate_series(13, 0, -1) AS i
+                    ) d
+                    LEFT JOIN (
+                        SELECT t.date, t.energy_kwh
+                        FROM machine_telemetry_daily t
+                        JOIN machines m ON t.machine_id = m.id AND m.is_deleted IS NOT TRUE
+                        JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active' AND {active_op_window}
+                    ) t ON d.date = t.date
+                    GROUP BY d.date
+                    ORDER BY d.date ASC;
+                """, (current_user.get("id"),))
+            elif is_client:
+                cur.execute("""
+                    SELECT 
+                        d.date::text, 
+                        TO_CHAR(d.date, 'FMDD Mon') AS display_date,
+                        TO_CHAR(d.date, 'FMDD Mon YYYY') AS full_date,
+                        COALESCE(SUM(t.energy_kwh), 0) AS total_kwh
+                    FROM (
+                        SELECT CURRENT_DATE - i AS date
+                        FROM generate_series(13, 0, -1) AS i
+                    ) d
+                    LEFT JOIN (
+                        SELECT t.date, t.energy_kwh
+                        FROM machine_telemetry_daily t
+                        JOIN machines m ON t.machine_id = m.id AND m.is_deleted IS NOT TRUE
+                        WHERE m.organization_id = %s
+                    ) t ON d.date = t.date
+                    GROUP BY d.date
+                    ORDER BY d.date ASC;
+                """, (client_org_id,))
+            else:
+                cur.execute("""
+                    SELECT 
+                        d.date::text, 
+                        TO_CHAR(d.date, 'FMDD Mon') AS display_date,
+                        TO_CHAR(d.date, 'FMDD Mon YYYY') AS full_date,
+                        COALESCE(SUM(t.energy_kwh), 0) AS total_kwh
+                    FROM (
+                        SELECT CURRENT_DATE - i AS date
+                        FROM generate_series(13, 0, -1) AS i
+                    ) d
+                    LEFT JOIN machine_telemetry_daily t ON d.date = t.date
+                    GROUP BY d.date
+                    ORDER BY d.date ASC;
+                """)
             energy_rows = cur.fetchall()
             energy_history = [
                 EnergyHistoryPoint(
@@ -190,7 +243,16 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
         cur.execute("SELECT to_regclass('public.alerts');")
         has_alerts = cur.fetchone()[0] is not None
         if has_alerts:
-            if is_client:
+            if is_client and current_user.get("role") == "OPERATOR":
+                cur.execute(f"""
+                    SELECT COUNT(*) FROM alerts a
+                    JOIN machines m ON a.machine_id = m.id AND m.is_deleted IS NOT TRUE
+                    JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active' AND {active_op_window}
+                    WHERE a.status = 'Active' AND a.is_deleted IS NOT TRUE;
+                """, (current_user.get("id"),))
+                open_alerts = cur.fetchone()[0]
+                alert_clients = 1 if open_alerts > 0 else 0
+            elif is_client:
                 cur.execute("""
                     SELECT COUNT(*) FROM alerts a
                     JOIN machines m ON a.machine_id = m.id
@@ -208,7 +270,7 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
         attention_machines = []
         if is_client:
             if current_user.get("role") == "OPERATOR":
-                cur.execute("""
+                cur.execute(f"""
                     SELECT 
                         m.id::text,
                         m.machine_code,
@@ -217,7 +279,7 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
                         'Offline' AS status,
                         'offline' AS variant
                     FROM machines m
-                    JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active'
+                    JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active' AND {active_op_window}
                     LEFT JOIN organizations o ON m.organization_id = o.id
                     WHERE LOWER(COALESCE(m.connectivity_status, 'offline')) = 'offline'
                       AND m.is_deleted IS NOT TRUE
@@ -276,7 +338,7 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
         if has_maint:
             if is_client:
                 if current_user.get("role") == "OPERATOR":
-                    cur.execute("""
+                    cur.execute(f"""
                         SELECT 
                             m.id::text,
                             m.machine_code,
@@ -285,7 +347,7 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
                             TO_CHAR(ms.scheduled_date, 'FMDD Mon YYYY') AS date
                         FROM maintenance_schedules ms
                         JOIN machines m ON ms.machine_id = m.id
-                        JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active'
+                        JOIN machine_assign_to_operators mato ON m.id = mato.machine_id AND mato.operator_id = %s AND mato.status = 'Active' AND {active_op_window}
                         LEFT JOIN organizations o ON ms.organization_id = o.id
                         WHERE ms.status = 'Scheduled' 
                           AND ms.is_deleted IS NOT TRUE 

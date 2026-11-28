@@ -102,7 +102,7 @@ export const ProfilePage: React.FC = () => {
       const updatedUser = await usersApi.update(currentUser.id, {
         first_name: formData.first_name.trim(),
         last_name: formData.last_name.trim(),
-        phone_number: formData.phone_number.trim() || undefined,
+        phone_number: formData.phone_number.trim() || null,
       });
 
       updateUser({

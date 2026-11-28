@@ -4,8 +4,8 @@ from typing import List
 from fastapi import APIRouter, HTTPException, status, Depends
 from ..database import get_db_cursor
 from ..schemas import UserCreate, UserUpdate, UserResponse
-from ..auth import get_password_hash, get_current_user
-from ..email_service import send_operator_welcome_email
+from ..auth import get_password_hash, get_current_user, hash_token, revoke_all_user_sessions
+from ..email_service import send_operator_welcome_email, send_password_reset_email
 
 router = APIRouter(prefix="/api/users", tags=["Users"], dependencies=[Depends(get_current_user)])
 
@@ -29,7 +29,7 @@ def get_all_users(current_user: dict = Depends(get_current_user)):
         if user_role == "OEM_MANAGER":
             cur.execute("""
                 SELECT u.id, u.organization_id, u.email, u.first_name, u.last_name, u.role, u.phone_number,
-                       u.is_active, u.last_login_at, u.created_at, u.updated_at, u.created_by, u.updated_by, u.deleted_by,
+                       u.is_active, u.two_factor_enabled, u.last_login_at, u.created_at, u.updated_at, u.created_by, u.updated_by, u.deleted_by,
                        o.company_name, o.client_code,
                        TRIM(CONCAT(cb.first_name, ' ', COALESCE(cb.last_name, ''))) as created_by_name
                 FROM users u
@@ -44,7 +44,7 @@ def get_all_users(current_user: dict = Depends(get_current_user)):
                 return []
             cur.execute("""
                 SELECT u.id, u.organization_id, u.email, u.first_name, u.last_name, u.role, u.phone_number,
-                       u.is_active, u.last_login_at, u.created_at, u.updated_at, u.created_by, u.updated_by, u.deleted_by,
+                       u.is_active, u.two_factor_enabled, u.last_login_at, u.created_at, u.updated_at, u.created_by, u.updated_by, u.deleted_by,
                        o.company_name, o.client_code,
                        TRIM(CONCAT(cb.first_name, ' ', COALESCE(cb.last_name, ''))) as created_by_name
                 FROM users u
@@ -77,10 +77,12 @@ def get_all_users(current_user: dict = Depends(get_current_user)):
 @router.get("/{user_id}", response_model=UserResponse)
 def get_user_by_id(user_id: str, current_user: dict = Depends(get_current_user)):
     user_role = current_user.get("role")
+    if user_role == "OPERATOR" and str(current_user.get("id")) != str(user_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied: Operators can only view their own profile.")
     with get_db_cursor() as cur:
         cur.execute("""
             SELECT u.id, u.organization_id, u.email, u.first_name, u.last_name, u.role, u.phone_number,
-                   u.is_active, u.last_login_at, u.created_at, u.updated_at, u.created_by, u.updated_by, u.deleted_by,
+                   u.is_active, u.two_factor_enabled, u.last_login_at, u.created_at, u.updated_at, u.created_by, u.updated_by, u.deleted_by,
                    o.company_name, o.client_code,
                    TRIM(CONCAT(cb.first_name, ' ', COALESCE(cb.last_name, ''))) as created_by_name
             FROM users u
@@ -131,6 +133,7 @@ def resend_invite(user_id: str, current_user: dict = Depends(get_current_user)):
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
 
         welcome_token = secrets.token_urlsafe(32)
+        hashed_welcome_token = hash_token(welcome_token)
         welcome_token_expires = datetime.now(timezone.utc) + timedelta(days=7)
 
         cur.execute("""
@@ -140,7 +143,7 @@ def resend_invite(user_id: str, current_user: dict = Depends(get_current_user)):
                 updated_at = CURRENT_TIMESTAMP,
                 updated_by = %s
             WHERE id = %s;
-        """, (welcome_token, welcome_token_expires, current_user.get("id"), user_id))
+        """, (hashed_welcome_token, welcome_token_expires, current_user.get("id"), user_id))
 
         try:
             cur.execute("SELECT company_name, client_code FROM organizations WHERE id = %s;", (u[1],))
@@ -149,7 +152,7 @@ def resend_invite(user_id: str, current_user: dict = Depends(get_current_user)):
             c_code = org_info[1] if org_info else ""
             send_operator_welcome_email(
                 to_email=u[2],
-                raw_password="[Use invitation link to set permanent password]",
+                raw_password=None,
                 company_name=c_name,
                 client_code=c_code,
                 recipient_name=f"{u[3]} {u[4] or ''}".strip(),
@@ -177,6 +180,7 @@ def trigger_password_reset(user_id: str, current_user: dict = Depends(get_curren
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
 
         reset_token = secrets.token_urlsafe(32)
+        hashed_reset_token = hash_token(reset_token)
         reset_token_expires = datetime.now(timezone.utc) + timedelta(hours=24)
 
         cur.execute("""
@@ -186,7 +190,7 @@ def trigger_password_reset(user_id: str, current_user: dict = Depends(get_curren
                 updated_at = CURRENT_TIMESTAMP,
                 updated_by = %s
             WHERE id = %s;
-        """, (reset_token, reset_token_expires, current_user.get("id"), user_id))
+        """, (hashed_reset_token, reset_token_expires, current_user.get("id"), user_id))
 
         try:
             send_password_reset_email(
@@ -265,15 +269,16 @@ def create_user(payload: UserCreate, current_user: dict = Depends(get_current_us
             client_code = org_row[1]
 
         welcome_token = secrets.token_urlsafe(32)
+        hashed_welcome_token = hash_token(welcome_token)
         welcome_token_expires = datetime.now(timezone.utc) + timedelta(days=7)
 
         cur.execute("""
             INSERT INTO users (
                 organization_id, email, password_hash, first_name, last_name, role, phone_number, is_active,
-                reset_token, reset_token_expires_at, created_by
+                must_change_password, reset_token, reset_token_expires_at, created_by
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, true, %s, %s, %s)
-            RETURNING id, organization_id, email, first_name, last_name, role, phone_number, is_active, last_login_at, created_at, updated_at, created_by, updated_by, deleted_by;
+            VALUES (%s, %s, %s, %s, %s, %s, %s, true, true, %s, %s, %s)
+            RETURNING id, organization_id, email, first_name, last_name, role, phone_number, is_active, must_change_password, two_factor_enabled, two_factor_setup_required, last_login_at, created_at, updated_at, created_by, updated_by, deleted_by;
         """, (
             org_id,
             normalized_email,
@@ -282,7 +287,7 @@ def create_user(payload: UserCreate, current_user: dict = Depends(get_current_us
             (payload.last_name or "").strip(),
             payload.role,
             payload.phone_number.strip() if payload.phone_number else None,
-            welcome_token,
+            hashed_welcome_token,
             welcome_token_expires,
             current_user.get("id")
         ))
@@ -395,11 +400,22 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Access denied: Cannot modify users of another organization."
                 )
+            if payload.role is not None and payload.role != target_role:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: Only OEM Managers can modify user roles."
+                )
             if str(current_user.get("id")) == str(user_id) and payload.email and payload.email.strip().lower() != target_current_email:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Access denied: Site Administrators cannot modify their own email address."
                 )
+
+        if payload.is_active is False and str(current_user.get("id")) == str(user_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Operation rejected: You cannot deactivate your currently active account."
+            )
 
         clean_email = None
         if payload.email:
@@ -426,31 +442,45 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
                 if is_same_org and clean_email != target_current_email:
                     cur.execute("UPDATE organizations SET email = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s;", (clean_email, target_org_id))
 
+        has_phone_update = "phone_number" in payload.model_fields_set
+        phone_val = payload.phone_number.strip() if payload.phone_number and payload.phone_number.strip() else None
+        should_revoke_tokens = (
+            payload.is_active is False
+            or (clean_email is not None and clean_email != target_current_email)
+            or (payload.role is not None and payload.role != target_role)
+        )
+
         cur.execute("""
             UPDATE users
             SET first_name = COALESCE(%s, first_name),
                 last_name = COALESCE(%s, last_name),
                 email = COALESCE(%s, email),
                 role = COALESCE(%s, role),
-                phone_number = %s,
+                phone_number = CASE WHEN %s IS TRUE THEN %s ELSE phone_number END,
                 is_active = COALESCE(%s, is_active),
+                token_version = CASE WHEN %s IS TRUE THEN token_version + 1 ELSE token_version END,
                 updated_by = %s,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = %s
-            RETURNING id, organization_id, email, first_name, last_name, role, phone_number, is_active, last_login_at, created_at, updated_at, created_by, updated_by, deleted_by;
+            RETURNING id, organization_id, email, first_name, last_name, role, phone_number, is_active, two_factor_enabled, two_factor_setup_required, last_login_at, created_at, updated_at, created_by, updated_by, deleted_by;
         """, (
             payload.first_name.strip() if payload.first_name else None,
             payload.last_name.strip() if payload.last_name else None,
             clean_email,
             payload.role,
-            payload.phone_number.strip() if payload.phone_number else None,
+            has_phone_update,
+            phone_val,
             payload.is_active,
+            should_revoke_tokens,
             current_user.get("id"),
             user_id
         ))
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+
+        if should_revoke_tokens:
+            revoke_all_user_sessions(cur, str(user_id))
 
         cols = [desc[0] for desc in cur.description]
         d = dict(zip(cols, row))
@@ -459,6 +489,9 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
             d["organization_id"] = str(d["organization_id"])
         if d.get("created_by"):
             d["created_by"] = str(d["created_by"])
+            cur.execute("SELECT TRIM(CONCAT(first_name, ' ', COALESCE(last_name, ''))) FROM users WHERE id = %s;", (d["created_by"],))
+            cb_row = cur.fetchone()
+            d["created_by_name"] = cb_row[0] if cb_row and cb_row[0] else None
         if d.get("updated_by"):
             d["updated_by"] = str(d["updated_by"])
         if d.get("deleted_by"):
@@ -468,10 +501,14 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
             cur.execute("""
                 UPDATE users
                 SET is_active = FALSE,
+                    token_version = token_version + 1,
                     updated_at = CURRENT_TIMESTAMP,
                     updated_by = %s
-                WHERE organization_id = %s AND role = 'OPERATOR' AND (is_deleted IS NOT TRUE);
+                WHERE organization_id = %s AND role = 'OPERATOR' AND (is_deleted IS NOT TRUE)
+                RETURNING id;
             """, (current_user.get("id"), d["organization_id"]))
+            for op_row in cur.fetchall():
+                revoke_all_user_sessions(cur, str(op_row[0]))
 
         d["status"] = compute_user_status(d.get("is_active", True), d.get("last_login_at"))
         return UserResponse(**d)
@@ -516,10 +553,23 @@ def delete_user(user_id: str, current_user: dict = Depends(get_current_user)):
             SET is_deleted = TRUE,
                 deleted_at = CURRENT_TIMESTAMP,
                 deleted_by = %s,
-                is_active = FALSE
+                is_active = FALSE,
+                token_version = token_version + 1
             WHERE id = %s AND is_deleted IS NOT TRUE
             RETURNING id, email, first_name, last_name;
         """, (current_user.get("id"), user_id))
         row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+        cur.execute("""
+            UPDATE machine_assign_to_operators
+            SET status = 'Revoked',
+                revoked_at = CURRENT_TIMESTAMP,
+                revoked_by = %s,
+                updated_by = %s,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE operator_id = %s AND status = 'Active';
+        """, (current_user.get("id"), current_user.get("id"), user_id))
+        revoke_all_user_sessions(cur, str(user_id))
 
         return {"message": "User removed successfully.", "id": str(row[0]), "email": row[1]}

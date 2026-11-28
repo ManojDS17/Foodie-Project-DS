@@ -61,8 +61,13 @@ def row_to_machine_dict(cols, row) -> dict:
     return d
 
 @router.get("/next-code")
-def get_next_machine_code():
+def get_next_machine_code(current_user: dict = Depends(get_current_user)):
     """Calculates the next sequential machine code in C001 series, preserving series order and never reusing any deleted or existing machine ID."""
+    if current_user.get("role") != "OEM_MANAGER":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Only OEM Managers can generate machine codes."
+        )
     with get_db_cursor() as cur:
         cur.execute("SELECT machine_code, serial_number FROM machines;")
         rows = cur.fetchall()
@@ -133,6 +138,8 @@ def get_all_machines(current_user: dict = Depends(get_current_user)):
                   ON m.id = mato.machine_id 
                  AND mato.operator_id = %s 
                  AND mato.status = 'Active'
+                 AND (mato.start_date IS NULL OR CURRENT_DATE >= mato.start_date)
+                 AND (mato.end_date IS NULL OR CURRENT_DATE <= mato.end_date)
                 WHERE (m.is_deleted IS NOT TRUE)
                 ORDER BY m.created_at DESC, m.machine_code DESC;
             """, (current_user.get("id"),))
@@ -375,6 +382,8 @@ def get_machine(machine_id: str, current_user: dict = Depends(get_current_user))
                   ON m.id = mato.machine_id 
                  AND mato.operator_id = %s 
                  AND mato.status = 'Active'
+                 AND (mato.start_date IS NULL OR CURRENT_DATE >= mato.start_date)
+                 AND (mato.end_date IS NULL OR CURRENT_DATE <= mato.end_date)
                 WHERE (m.id::text = %s OR UPPER(m.machine_code) = UPPER(%s) OR UPPER(m.serial_number) = UPPER(%s)) 
                   AND (m.is_deleted IS NOT TRUE);
                 """,
@@ -602,6 +611,17 @@ def update_machine(machine_id: str, payload: MachineUpdate, current_user: dict =
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Access denied: You do not have permission to modify this machine."
                 )
+            restricted_oem_fields = {
+                "serial_number", "model", "model_id", "capacity", "hardware_version",
+                "organization_id", "lease_location_label", "lease_start_date", "lease_end_date",
+                "lease_status", "plc_software_version", "energy_meter_model", "deodor_model",
+                "extractor_model", "connectivity_status", "operational_status", "is_active"
+            }
+            if restricted_oem_fields.intersection(payload.model_fields_set):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: Only OEM Managers can modify machine hardware, lease terms, or connectivity status."
+                )
 
         if payload.serial_number:
             normalized_serial = payload.serial_number.strip().upper()
@@ -637,8 +657,8 @@ def update_machine(machine_id: str, payload: MachineUpdate, current_user: dict =
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Access denied: Only OEM Managers can assign, transfer, or unassign machine leases."
                 )
-            cur.execute("UPDATE machines SET organization_id = %s WHERE id = %s;", (payload.organization_id, real_machine_id))
             if payload.organization_id is None:
+                cur.execute("UPDATE machines SET organization_id = %s WHERE id = %s;", (payload.organization_id, real_machine_id))
                 cur.execute("UPDATE machine_leases SET lease_status = 'Terminated', terminated_at = CURRENT_TIMESTAMP, terminated_by = %s WHERE machine_id = %s AND lease_status = 'Active';", (current_user.get("id"), real_machine_id))
                 cur.execute("""
                     UPDATE machine_assign_to_operators
@@ -649,20 +669,20 @@ def update_machine(machine_id: str, payload: MachineUpdate, current_user: dict =
                     WHERE machine_id = %s AND status = 'Active';
                 """, (current_user.get("id"), real_machine_id))
             else:
-                cur.execute("""
-                    UPDATE machine_assign_to_operators
-                    SET status = 'Revoked',
-                        revoked_at = CURRENT_TIMESTAMP,
-                        revoked_by = %s,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE machine_id = %s AND organization_id != %s AND status = 'Active';
-                """, (current_user.get("id"), real_machine_id, payload.organization_id))
                 l_start = payload.lease_start_date.strip() if payload.lease_start_date and payload.lease_start_date.strip() else None
                 l_end = payload.lease_end_date.strip() if payload.lease_end_date and payload.lease_end_date.strip() else None
                 try:
                     start_dt = datetime.strptime(l_start, "%Y-%m-%d").date() if l_start else date.today()
                 except ValueError:
-                    start_dt = date.today()
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Invalid lease start date format ({l_start}). Expected YYYY-MM-DD."
+                    )
+                if start_dt < date.today():
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Lease start date ({l_start}) cannot be in the past."
+                    )
                 l_start_str = start_dt.strftime("%Y-%m-%d")
 
                 if not l_end:
@@ -674,18 +694,27 @@ def update_machine(machine_id: str, payload: MachineUpdate, current_user: dict =
                 else:
                     try:
                         parsed_end = datetime.strptime(l_end, "%Y-%m-%d").date()
-                        if parsed_end < start_dt:
-                            raise HTTPException(
-                                status_code=status.HTTP_400_BAD_REQUEST,
-                                detail=f"Lease end date ({l_end}) cannot be earlier than lease start date ({l_start_str})."
-                            )
-                        l_end_str = parsed_end.strftime("%Y-%m-%d")
                     except ValueError:
-                        try:
-                            end_dt = start_dt.replace(year=start_dt.year + 1)
-                        except ValueError:
-                            end_dt = start_dt.replace(month=2, day=28, year=start_dt.year + 1)
-                        l_end_str = end_dt.strftime("%Y-%m-%d")
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Invalid lease end date format ({l_end}). Expected YYYY-MM-DD."
+                        )
+                    if parsed_end < start_dt:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Lease end date ({l_end}) cannot be earlier than lease start date ({l_start_str})."
+                        )
+                    l_end_str = parsed_end.strftime("%Y-%m-%d")
+
+                cur.execute("UPDATE machines SET organization_id = %s WHERE id = %s;", (payload.organization_id, real_machine_id))
+                cur.execute("""
+                    UPDATE machine_assign_to_operators
+                    SET status = 'Revoked',
+                        revoked_at = CURRENT_TIMESTAMP,
+                        revoked_by = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE machine_id = %s AND organization_id != %s AND status = 'Active';
+                """, (current_user.get("id"), real_machine_id, payload.organization_id))
 
                 has_lease_loc = "lease_location_label" in payload.model_fields_set
                 lease_loc = payload.lease_location_label.strip() if payload.lease_location_label and payload.lease_location_label.strip() else None
@@ -750,13 +779,24 @@ def update_machine(machine_id: str, payload: MachineUpdate, current_user: dict =
                 try:
                     start_dt = datetime.strptime(l_start, "%Y-%m-%d").date()
                 except ValueError:
-                    pass
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Invalid lease start date format ({l_start}). Expected YYYY-MM-DD."
+                    )
+                if start_dt != existing_start and start_dt < date.today():
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Lease start date ({l_start}) cannot be in the past."
+                    )
             end_dt = None
             if l_end:
                 try:
                     end_dt = datetime.strptime(l_end, "%Y-%m-%d").date()
                 except ValueError:
-                    pass
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Invalid lease end date format ({l_end}). Expected YYYY-MM-DD."
+                    )
 
             eff_start = start_dt if start_dt else existing_start
             eff_end = end_dt if end_dt else existing_end
@@ -790,7 +830,40 @@ def update_machine(machine_id: str, payload: MachineUpdate, current_user: dict =
                 real_machine_id
             ))
 
-        should_update_mach_loc = ('location_label' in payload.model_fields_set and not is_lease_assign and not is_lease_edit)
+            cur.execute("""
+                UPDATE machine_assign_to_operators SET
+                    location = CASE WHEN %s IS TRUE THEN %s ELSE location END,
+                    start_date = COALESCE(%s::DATE, start_date),
+                    end_date = COALESCE(%s::DATE, end_date),
+                    updated_by = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE machine_id = %s AND status = 'Active';
+            """, (
+                has_lease_loc,
+                lease_loc,
+                l_start_str,
+                l_end_str,
+                current_user.get("id"),
+                real_machine_id
+            ))
+
+        should_update_mach_loc = ('location_label' in payload.model_fields_set and not is_lease_assign)
+        mach_loc_val = payload.location_label.strip() if payload.location_label and payload.location_label.strip() else None
+        if should_update_mach_loc and existing[3] is not None and "lease_location_label" not in payload.model_fields_set:
+            cur.execute("""
+                UPDATE machine_leases
+                SET location_label = %s,
+                    updated_by = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE machine_id = %s AND lease_status = 'Active';
+            """, (mach_loc_val, current_user.get("id"), real_machine_id))
+            cur.execute("""
+                UPDATE machine_assign_to_operators
+                SET location = %s,
+                    updated_by = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE machine_id = %s AND status = 'Active';
+            """, (mach_loc_val, current_user.get("id"), real_machine_id))
         cur.execute("""
             UPDATE machines SET
                 serial_number = COALESCE(%s, serial_number),

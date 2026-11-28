@@ -2,7 +2,7 @@ import os
 from contextlib import contextmanager
 from dotenv import load_dotenv
 import psycopg2
-from psycopg2.pool import SimpleConnectionPool
+from psycopg2.pool import ThreadedConnectionPool
 import bcrypt
 
 load_dotenv()
@@ -15,8 +15,8 @@ DB_NAME = os.getenv("DB_NAME", "foodie_db")
 DB_USER = os.getenv("DB_USER", "postgres")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "")
 
-# Initialize PostgreSQL Connection Pool
-pool = SimpleConnectionPool(
+# Thread-safe PostgreSQL connection pool for FastAPI sync worker threads
+pool = ThreadedConnectionPool(
     minconn=1,
     maxconn=20,
     host=DB_HOST,
@@ -72,6 +72,9 @@ def run_schema_migrations(cur):
     # 2. Users schema migrations
     cur.execute("""
         ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INT NOT NULL DEFAULT 1;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_enabled BOOLEAN DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_setup_required BOOLEAN DEFAULT FALSE;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token VARCHAR(255);
         ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token_expires_at TIMESTAMP WITH TIME ZONE;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;
@@ -205,6 +208,86 @@ def run_schema_migrations(cur):
         ALTER TABLE machine_assign_to_operators ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL;
     """)
 
+    # 7. Settings schema migrations
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+            session_timeout_minutes INT DEFAULT NULL,
+            fallback_session_timeout_minutes INT DEFAULT NULL,
+            created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+            updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+            deleted_by UUID REFERENCES users(id) ON DELETE SET NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            deleted_at TIMESTAMP WITH TIME ZONE DEFAULT NULL,
+            is_deleted BOOLEAN DEFAULT FALSE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_settings_unique_scope 
+        ON settings ((COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid))) 
+        WHERE (is_deleted IS NOT TRUE);
+
+        INSERT INTO settings (organization_id, session_timeout_minutes, fallback_session_timeout_minutes)
+        SELECT NULL, NULL, NULL
+        WHERE NOT EXISTS (
+            SELECT 1 FROM settings WHERE organization_id IS NULL AND is_deleted IS NOT TRUE
+        );
+    """)
+
+    # 8. Two-Factor Authentication & Login Audit Logs
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_two_factor (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE UNIQUE,
+            secret_key VARCHAR(255) NOT NULL,
+            is_enabled BOOLEAN DEFAULT FALSE,
+            enabled_at TIMESTAMP WITH TIME ZONE DEFAULT NULL,
+            last_verified_at TIMESTAMP WITH TIME ZONE DEFAULT NULL,
+            last_verified_counter BIGINT DEFAULT NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        );
+        ALTER TABLE user_two_factor ADD COLUMN IF NOT EXISTS last_verified_counter BIGINT DEFAULT NULL;
+        CREATE INDEX IF NOT EXISTS idx_utf_user_id ON user_two_factor(user_id);
+
+        CREATE TABLE IF NOT EXISTS login_audit_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            email VARCHAR(255) NOT NULL,
+            role VARCHAR(50) NOT NULL,
+            organization_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
+            invited_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+            invited_by_org_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
+            is_first_login BOOLEAN DEFAULT FALSE,
+            ip_address VARCHAR(100),
+            user_agent TEXT,
+            login_timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_lal_user_id ON login_audit_logs(user_id);
+        CREATE INDEX IF NOT EXISTS idx_lal_login_timestamp ON login_audit_logs(login_timestamp);
+
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_version INT NOT NULL DEFAULT 1,
+            last_activity_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            is_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+            ip_address VARCHAR(100),
+            user_agent TEXT,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_us_user_id ON user_sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_us_lookup ON user_sessions(id, is_revoked);
+
+        CREATE TABLE IF NOT EXISTS rate_limit_events (
+            id BIGSERIAL PRIMARY KEY,
+            rate_key VARCHAR(255) NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_rle_key_created ON rate_limit_events(rate_key, created_at);
+    """)
+
 def seed_demo_data(cur):
     """Seed non-production demo accounts, organizations, and machines safely."""
     # Organization setup for local development
@@ -225,7 +308,7 @@ def seed_demo_data(cur):
     else:
         org_id = org[0]
 
-    pw_hash = bcrypt.hashpw(b"admin123", bcrypt.gensalt(10)).decode('utf-8')
+    pw_hash = bcrypt.hashpw(b"admin123", bcrypt.gensalt(12)).decode('utf-8')
 
     cur.execute("DELETE FROM users WHERE email IN ('admin@powertech.example', 'sam.taylor@greenvalley.example', 'priya.shah@greenvalley.example');")
 
@@ -314,6 +397,15 @@ def seed_demo_data(cur):
           )
         ON CONFLICT (operator_id, machine_id) WHERE status = 'Active' DO NOTHING;
     """)
+
+    # 7. Global Settings Seed
+    cur.execute("SELECT id FROM settings WHERE organization_id IS NULL AND is_deleted IS NOT TRUE;")
+    if not cur.fetchone():
+        cur.execute("""
+            INSERT INTO settings (
+                organization_id, session_timeout_minutes, fallback_session_timeout_minutes
+            ) VALUES (NULL, NULL, NULL);
+        """)
 
 def init_db():
     """Verify database connection, run migrations, and seed development data if non-production."""

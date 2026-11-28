@@ -27,6 +27,7 @@ import { Toast } from '../common/Toast';
 import { RowActionMenu } from '../common/RowActionMenu';
 import { operatorAssignmentsApi, usersApi } from '../../services/api';
 import { useSilentRefresh } from '../../hooks';
+import { sanitizeWebsiteHref } from '../../utils/validators';
 import type { Organization, Machine, User, OperatorMachineAssignment } from '../../types';
 
 export interface ClientDetailViewProps {
@@ -125,12 +126,12 @@ export const ClientDetailView: React.FC<ClientDetailViewProps> = ({
     if (!removingUser) return;
     try {
       setIsDeletingUser(true);
-      await usersApi.update(removingUser.id, { is_active: false });
-      setToast({ message: 'User marked as inactive.', type: 'success' });
+      await usersApi.delete(removingUser.id);
+      setToast({ message: 'User removed from team.', type: 'success' });
       setRemovingUser(null);
       refreshUsers();
     } catch (err: any) {
-      setToast({ message: err.message || 'Failed to update user status.', type: 'error' });
+      setToast({ message: err.message || 'Failed to remove user.', type: 'error' });
     } finally {
       setIsDeletingUser(false);
     }
@@ -478,12 +479,12 @@ export const ClientDetailView: React.FC<ClientDetailViewProps> = ({
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 text-xs text-foreground-muted mt-1.5">
+            <div className="flex flex-wrap items-center gap-4 text-xs text-foreground-muted mt-1.5 min-w-0">
               <span>{client.client_code}</span>
               <span>{client.business_type || 'Corporate'}</span>
-              <span className="flex items-center gap-1">
-                <MapPin className="w-3.5 h-3.5 text-foreground-subtle" />
-                <span>{formatLocation(client.billing_address)}</span>
+              <span className="flex items-center gap-1 min-w-0 max-w-sm">
+                <MapPin className="w-3.5 h-3.5 text-foreground-subtle shrink-0" />
+                <span className="truncate">{formatLocation(client.billing_address)}</span>
               </span>
               <span className="flex items-center gap-1">
                 <Calendar className="w-3.5 h-3.5 text-foreground-subtle" />
@@ -652,9 +653,9 @@ export const ClientDetailView: React.FC<ClientDetailViewProps> = ({
               </span>
             </div>
 
-            <div>
+            <div className="min-w-0">
               <span className="block text-xs text-foreground-muted">Full name / Company name</span>
-              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1">
+              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1 [overflow-wrap:anywhere]">
                 {client.company_name}
               </span>
             </div>
@@ -702,26 +703,26 @@ export const ClientDetailView: React.FC<ClientDetailViewProps> = ({
           </h2>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-y-5 gap-x-6">
-            <div>
+            <div className="min-w-0">
               <span className="block text-xs text-foreground-muted">Point of contact</span>
-              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1">
+              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1 [overflow-wrap:anywhere]">
                 {client.contact_poc || '—'}
               </span>
             </div>
 
-            <div>
+            <div className="min-w-0">
               <span className="block text-xs text-foreground-muted">Phone number</span>
-              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1">
+              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1 [overflow-wrap:anywhere]">
                 {client.phone_number || '—'}
               </span>
             </div>
 
-            <div>
+            <div className="min-w-0">
               <span className="block text-xs text-foreground-muted">Email</span>
               {client.email ? (
                 <a
                   href={`mailto:${client.email}`}
-                  className="block text-xs sm:text-sm font-semibold text-foreground hover:text-primary mt-1 transition-colors"
+                  className="block text-xs sm:text-sm font-semibold text-foreground hover:text-primary mt-1 transition-colors [overflow-wrap:anywhere]"
                 >
                   {client.email}
                 </a>
@@ -730,23 +731,34 @@ export const ClientDetailView: React.FC<ClientDetailViewProps> = ({
               )}
             </div>
 
-            <div>
+            <div className="min-w-0">
               <span className="block text-xs text-foreground-muted">Website</span>
-              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1">
-                {client.website || '—'}
-              </span>
+              {sanitizeWebsiteHref(client.website) ? (
+                <a
+                  href={sanitizeWebsiteHref(client.website)!}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="block text-xs sm:text-sm font-semibold text-foreground hover:text-primary mt-1 transition-colors [overflow-wrap:anywhere]"
+                >
+                  {client.website}
+                </a>
+              ) : (
+                <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1 [overflow-wrap:anywhere]">
+                  {client.website || '—'}
+                </span>
+              )}
             </div>
 
-            <div>
+            <div className="min-w-0">
               <span className="block text-xs text-foreground-muted">Billing address</span>
-              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1">
+              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1 [overflow-wrap:anywhere]">
                 {client.billing_address || '—'}
               </span>
             </div>
 
-            <div>
+            <div className="min-w-0">
               <span className="block text-xs text-foreground-muted">Shipping address</span>
-              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1">
+              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1 [overflow-wrap:anywhere]">
                 {client.shipping_address || '—'}
               </span>
             </div>

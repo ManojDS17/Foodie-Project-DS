@@ -28,7 +28,6 @@ export interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({ onOpenMobileMenu }) => {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
-  const isOem = user?.role === 'OEM_MANAGER';
 
   // Search State
   const [searchQuery, setSearchQuery] = useState('');
@@ -416,19 +415,19 @@ export const Header: React.FC<HeaderProps> = ({ onOpenMobileMenu }) => {
                           <span>Profile</span>
                         </button>
 
-                        {isOem && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsUserMenuOpen(false);
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsUserMenuOpen(false);
+                            if (user?.role !== 'OPERATOR') {
                               navigate('/settings');
-                            }}
-                            className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-semibold text-foreground hover:bg-surface-muted transition-colors cursor-pointer text-left"
-                          >
-                            <Settings className="w-4 h-4 text-foreground" />
-                            <span>Settings</span>
-                          </button>
-                        )}
+                            }
+                          }}
+                          className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-semibold text-foreground hover:bg-surface-muted transition-colors cursor-pointer text-left"
+                        >
+                          <Settings className="w-4 h-4 text-foreground" />
+                          <span>Settings</span>
+                        </button>
 
                         <div
                           className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold text-foreground select-none pointer-events-none cursor-default text-left"

@@ -120,6 +120,8 @@ def search_entities(
                   ON m.id = mato.machine_id 
                  AND mato.operator_id = %s 
                  AND mato.status = 'Active'
+                 AND (mato.start_date IS NULL OR CURRENT_DATE >= mato.start_date)
+                 AND (mato.end_date IS NULL OR CURRENT_DATE <= mato.end_date)
                 LEFT JOIN machine_leases ml ON m.id = ml.machine_id AND ml.lease_status = 'Active'
                 LEFT JOIN organizations o ON m.organization_id = o.id
                 WHERE (m.is_deleted IS NOT TRUE)

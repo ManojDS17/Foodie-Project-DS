@@ -4,6 +4,7 @@ import { Button } from '../common/ui';
 import { machinesApi } from '../../services/api';
 import { calculateOneYearLeaseEndDate } from './AssignMachinesSection';
 import { validateLocationInput } from '../machines/AddMachineView';
+import { getLocalTodayISO } from '../../utils/validators';
 import type { Machine } from '../../types';
 
 export interface EditAssignedMachineModalProps {
@@ -42,6 +43,9 @@ export const EditAssignedMachineModal: React.FC<EditAssignedMachineModalProps> =
 
   if (!isOpen || !machine) return null;
 
+  const origStart = machine.lease_start_date ? machine.lease_start_date.split('T')[0] : '';
+  const todayLocal = getLocalTodayISO();
+
   const handleClose = () => {
     if (isSubmitting) return;
     setError(null);
@@ -56,6 +60,10 @@ export const EditAssignedMachineModal: React.FC<EditAssignedMachineModalProps> =
         setError(locErr);
         return;
       }
+    }
+    if (leaseStartDate && leaseStartDate !== origStart && leaseStartDate < todayLocal) {
+      setError('Lease start date cannot be in the past.');
+      return;
     }
     if (leaseStartDate && leaseEndDate && leaseEndDate < leaseStartDate) {
       setError('Lease end date cannot be earlier than lease start date.');
@@ -169,6 +177,7 @@ export const EditAssignedMachineModal: React.FC<EditAssignedMachineModalProps> =
                   id="assigned-machine-start-date"
                   type="date"
                   value={leaseStartDate}
+                  min={!origStart || origStart >= todayLocal ? todayLocal : undefined}
                   onChange={(e) => {
                     const newStart = e.target.value;
                     setLeaseStartDate(newStart);
@@ -192,6 +201,7 @@ export const EditAssignedMachineModal: React.FC<EditAssignedMachineModalProps> =
                   id="assigned-machine-end-date"
                   type="date"
                   value={leaseEndDate}
+                  min={leaseStartDate || todayLocal}
                   onChange={(e) => {
                     setLeaseEndDate(e.target.value);
                     if (error) setError(null);

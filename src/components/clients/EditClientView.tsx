@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   MapPin,
   AlertCircle,
@@ -9,6 +9,7 @@ import {
 import { orgsApi } from '../../services/api';
 import { Button } from '../common/ui';
 import { formatABN, isValidABN, sanitizePhoneNumber, validatePhoneNumberInput, isValidEmail } from './AddClientView';
+import { validateWebsiteUrl } from '../../utils/validators';
 import type { Organization } from '../../types';
 
 export interface EditClientViewProps {
@@ -46,10 +47,18 @@ export const EditClientView: React.FC<EditClientViewProps> = ({
     email: client.email || '',
     website: client.website || '',
     billing_address: client.billing_address || '',
+    shipping_address: client.shipping_address || '',
   });
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const topRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (error) {
+      topRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [error]);
 
   // Duplicate & Checksum ABN validation
   const cleanTaxDigits = formData.tax_id ? formData.tax_id.replace(/\D/g, '') : '';
@@ -101,6 +110,21 @@ export const EditClientView: React.FC<EditClientViewProps> = ({
       setError('Please enter the billing address.');
       return;
     }
+    if (formData.billing_address.trim().length > 250) {
+      setError('Billing address cannot exceed 250 characters.');
+      return;
+    }
+    if (formData.shipping_address.trim().length > 250) {
+      setError('Shipping address cannot exceed 250 characters.');
+      return;
+    }
+    if (formData.website.trim()) {
+      const websiteErr = validateWebsiteUrl(formData.website);
+      if (websiteErr) {
+        setError(websiteErr);
+        return;
+      }
+    }
     if (formData.phone_number.trim()) {
       const phoneErr = validatePhoneNumberInput(formData.phone_number);
       if (phoneErr) {
@@ -142,8 +166,9 @@ export const EditClientView: React.FC<EditClientViewProps> = ({
         contact_poc: formData.contact_poc.trim() || undefined,
         phone_number: formData.phone_number.trim() || undefined,
         email: client.email || formData.email.trim(),
-        website: formData.website.trim() || undefined,
-        billing_address: formData.billing_address.trim() || undefined,
+        website: formData.website.trim() || null,
+        billing_address: formData.billing_address.trim(),
+        shipping_address: formData.shipping_address.trim() || null,
       });
 
       onSuccess(updated);
@@ -164,7 +189,7 @@ export const EditClientView: React.FC<EditClientViewProps> = ({
   const clientStatus = client.status || (client.is_active ? 'Active' : 'Inactive');
 
   return (
-    <div className="flex flex-col gap-6 max-w-[1400px] mx-auto select-none pb-12">
+    <div ref={topRef} className="flex flex-col gap-6 max-w-[1400px] mx-auto select-none pb-12">
       {/* 1. Breadcrumbs */}
       <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs text-foreground-muted pt-1">
         <button
@@ -215,13 +240,13 @@ export const EditClientView: React.FC<EditClientViewProps> = ({
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 text-xs text-foreground-muted mt-1.5">
+            <div className="flex flex-wrap items-center gap-4 text-xs text-foreground-muted mt-1.5 min-w-0">
               <span className="font-mono font-semibold text-foreground">{client.client_code}</span>
               <span>{formData.business_type}</span>
               {client.billing_address && (
-                <span className="flex items-center gap-1">
-                  <MapPin className="w-3.5 h-3.5 text-foreground-subtle" />
-                  <span>{client.billing_address}</span>
+                <span className="flex items-center gap-1 min-w-0 max-w-sm">
+                  <MapPin className="w-3.5 h-3.5 text-foreground-subtle shrink-0" />
+                  <span className="truncate">{client.billing_address}</span>
                 </span>
               )}
             </div>
@@ -486,7 +511,7 @@ export const EditClientView: React.FC<EditClientViewProps> = ({
             </div>
 
             {/* Website */}
-            <div className="lg:col-span-3">
+            <div className="min-w-0">
               <label className="block text-xs font-semibold text-foreground mb-1.5">
                 Website
               </label>
@@ -495,25 +520,44 @@ export const EditClientView: React.FC<EditClientViewProps> = ({
                 name="website"
                 value={formData.website}
                 onChange={handleChange}
+                maxLength={200}
                 placeholder="e.g. https://company.com"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs"
               />
             </div>
 
-            {/* Billing Address */}
-            <div className="md:col-span-2 lg:col-span-3">
-              <label className="block text-xs font-semibold text-foreground mb-1.5">
-                Billing address <span className="text-status-fault-text">*</span>
-              </label>
-              <input
-                type="text"
-                name="billing_address"
-                value={formData.billing_address}
-                onChange={handleChange}
-                placeholder="e.g. Railway Ave, Mount Isa QLD 4825"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs"
-                required
-              />
+            {/* Billing & Shipping Address */}
+            <div className="md:col-span-2 lg:col-span-3 grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div>
+                <label className="block text-xs font-semibold text-foreground mb-1.5">
+                  Billing address <span className="text-status-fault-text">*</span>
+                </label>
+                <input
+                  type="text"
+                  name="billing_address"
+                  value={formData.billing_address}
+                  onChange={handleChange}
+                  maxLength={250}
+                  placeholder="e.g. Railway Ave, Mount Isa QLD 4825"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-foreground mb-1.5">
+                  Shipping address (optional)
+                </label>
+                <input
+                  type="text"
+                  name="shipping_address"
+                  value={formData.shipping_address}
+                  onChange={handleChange}
+                  maxLength={250}
+                  placeholder="Optional delivery or warehouse address"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs"
+                />
+              </div>
             </div>
           </div>
         </div>

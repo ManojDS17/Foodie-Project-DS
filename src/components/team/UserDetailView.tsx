@@ -317,6 +317,18 @@ export const UserDetailView: React.FC<UserDetailViewProps> = ({
             </div>
 
             <div>
+              <span className="text-foreground-muted block text-[11px] mb-1">Added by</span>
+              <span className="font-semibold text-foreground">{user.created_by_name || '—'}</span>
+            </div>
+
+            <div>
+              <span className="text-foreground-muted block text-[11px] mb-1">Two-factor authentication</span>
+              <span className="font-semibold text-foreground">
+                {user.two_factor_enabled ? 'Enabled' : 'Disabled'}
+              </span>
+            </div>
+
+            <div>
               <span className="text-foreground-muted block text-[11px] mb-1">Joined</span>
               <span className="font-semibold text-foreground">{joinedDate}</span>
             </div>

@@ -5,14 +5,19 @@ from typing import List
 from fastapi import APIRouter, HTTPException, status, Depends
 from ..database import get_db_cursor
 from ..schemas import OrganizationCreate, OrganizationUpdate, OrganizationResponse, BulkDeleteRequest
-from ..auth import get_current_user, get_password_hash
+from ..auth import get_current_user, get_password_hash, hash_token, revoke_org_sessions
 from ..email_service import send_client_welcome_email
 
 router = APIRouter(prefix="/api/organizations", tags=["Organizations"], dependencies=[Depends(get_current_user)])
 
 @router.get("/next-code")
-def get_next_client_code():
+def get_next_client_code(current_user: dict = Depends(get_current_user)):
     """Calculates the next sequential client code in CL-0001 series, preserving series order and never reusing any deleted or existing client ID."""
+    if current_user.get("role") != "OEM_MANAGER":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Only OEM Managers can generate client codes."
+        )
     with get_db_cursor() as cur:
         cur.execute("SELECT client_code FROM organizations;")
         rows = cur.fetchall()
@@ -262,6 +267,7 @@ def create_organization(payload: OrganizationCreate, current_user: dict = Depend
             last_name = name_parts[1] if len(name_parts) > 1 else ""
 
             welcome_token = secrets.token_urlsafe(32)
+            hashed_welcome_token = hash_token(welcome_token)
             welcome_token_expires = datetime.now(timezone.utc) + timedelta(days=7)
 
             if existing_user:
@@ -270,6 +276,8 @@ def create_organization(payload: OrganizationCreate, current_user: dict = Depend
                     SET organization_id = %s,
                         password_hash = %s,
                         role = 'SITE_ADMIN',
+                        must_change_password = TRUE,
+                        two_factor_setup_required = FALSE,
                         reset_token = %s,
                         reset_token_expires_at = %s,
                         is_active = TRUE,
@@ -278,15 +286,15 @@ def create_organization(payload: OrganizationCreate, current_user: dict = Depend
                         deleted_by = NULL,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = %s;
-                """, (new_org_id, pw_hash, welcome_token, welcome_token_expires, existing_user[0]))
+                """, (new_org_id, pw_hash, hashed_welcome_token, welcome_token_expires, existing_user[0]))
             else:
                 cur.execute("""
                     INSERT INTO users (
                         organization_id, email, password_hash, first_name, last_name, role, phone_number, is_active,
-                        reset_token, reset_token_expires_at, created_by
+                        must_change_password, reset_token, reset_token_expires_at, created_by
                     ) VALUES (
                         %s, %s, %s, %s, %s, 'SITE_ADMIN', %s, TRUE,
-                        %s, %s, %s
+                        TRUE, %s, %s, %s
                     );
                 """, (
                     new_org_id,
@@ -295,7 +303,7 @@ def create_organization(payload: OrganizationCreate, current_user: dict = Depend
                     first_name,
                     last_name,
                     payload.phone_number.strip() if payload.phone_number else None,
-                    welcome_token,
+                    hashed_welcome_token,
                     welcome_token_expires,
                     current_user.get("id")
                 ))
@@ -322,7 +330,15 @@ def create_organization(payload: OrganizationCreate, current_user: dict = Depend
                     try:
                         start_dt = datetime.strptime(l_start, "%Y-%m-%d").date() if l_start else date.today()
                     except ValueError:
-                        start_dt = date.today()
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Invalid lease start date format ({l_start}). Expected YYYY-MM-DD."
+                        )
+                    if start_dt < date.today():
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Lease start date ({l_start}) cannot be in the past."
+                        )
                     l_start_str = start_dt.strftime("%Y-%m-%d")
 
                     # Calculate 1 year later if end date is missing or empty
@@ -439,11 +455,22 @@ def update_organization(org_id: str, payload: OrganizationUpdate, current_user: 
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Client organization '{org_id}' not found.")
         real_org_id = str(existing[0])
 
-        if user_role != "OEM_MANAGER" and str(current_user.get("organization_id")) != real_org_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access denied: You do not have permission to modify another client's organization."
-            )
+        if user_role != "OEM_MANAGER":
+            if str(current_user.get("organization_id")) != real_org_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: You do not have permission to modify another client's organization."
+                )
+            restricted_org_fields = {
+                "is_active", "status", "payment_terms", "onboarding_date",
+                "tax_id", "business_type", "email", "company_name"
+            }
+            attempted = restricted_org_fields.intersection(update_data.keys())
+            if attempted:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: Only OEM Managers can modify client status, billing terms, or registration fields."
+                )
 
         set_clauses = []
         params = []
@@ -532,6 +559,7 @@ def update_organization(org_id: str, payload: OrganizationUpdate, current_user: 
                     updated_at = CURRENT_TIMESTAMP
                 WHERE organization_id = %s;
             """, (real_org_id,))
+            revoke_org_sessions(cur, real_org_id)
 
         cur.execute("SELECT is_active, status FROM organizations WHERE id = %s;", (real_org_id,))
         prior_org = cur.fetchone()
@@ -613,6 +641,7 @@ def delete_organization(org_id: str, current_user: dict = Depends(get_current_us
                 token_version = token_version + 1
             WHERE organization_id = %s AND (is_deleted IS NOT TRUE);
         """, (current_user.get("id"), real_org_id))
+        revoke_org_sessions(cur, real_org_id)
 
         cur.execute("""
             UPDATE organizations
@@ -659,6 +688,8 @@ def bulk_delete_organizations(payload: BulkDeleteRequest, current_user: dict = D
                 token_version = token_version + 1
             WHERE organization_id::text = ANY(%s) AND (is_deleted IS NOT TRUE);
         """, (current_user.get("id"), payload.ids))
+        for oid in payload.ids:
+            revoke_org_sessions(cur, oid)
 
         cur.execute("""
             UPDATE organizations

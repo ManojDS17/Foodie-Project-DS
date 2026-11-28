@@ -25,6 +25,8 @@ export const Sidebar: React.FC = () => {
   const { user } = useAuth();
   const userRole = user?.role || 'OPERATOR';
 
+  const isOperator = userRole === 'OPERATOR';
+
   // Navigation Items per role:
   // - OEM_MANAGER: Home, Clients, Machines, Sustainability (P2), Reports, Alerts, Settings
   // - SITE_ADMIN: Home, Machines, Team, Sustainability (P2), Reports, Alerts, Settings
@@ -37,7 +39,7 @@ export const Sidebar: React.FC = () => {
     ...(userRole !== 'OPERATOR' ? [{ to: '/sustainability', label: 'Sustainability', icon: Leaf, badge: 'P2' }] : []),
     { to: '/reports', label: 'Reports', icon: FileText },
     { to: '/alerts', label: 'Alerts', icon: Bell },
-    ...(userRole === 'OEM_MANAGER' ? [{ to: '/settings', label: 'Settings', icon: Settings }] : []),
+    { to: isOperator ? '#' : '/settings', label: 'Settings', icon: Settings },
   ];
 
   return (
@@ -64,12 +66,37 @@ export const Sidebar: React.FC = () => {
             );
           }
 
+          if (item.to === '#') {
+            return (
+              <div
+                key={item.label}
+                className="w-full flex flex-col items-center justify-center py-2 px-1 rounded-xl transition-colors duration-150 relative cursor-default border border-transparent text-foreground-muted hover:text-foreground hover:bg-surface-subtle select-none"
+              >
+                <div className="relative">
+                  <Icon className="w-5 h-5" />
+                  {item.badge && (
+                    <span className="absolute -top-1.5 -right-3 text-[9px] font-extrabold text-foreground-dim bg-slate-100 border border-slate-200 px-1 rounded-full leading-tight">
+                      {item.badge}
+                    </span>
+                  )}
+                </div>
+                <span className="text-[10px] font-semibold mt-1 tracking-tight text-center leading-tight">
+                  {item.label}
+                </span>
+              </div>
+            );
+          }
+
           return (
             <NavLink
               key={item.to}
               to={item.to}
               end={item.to === '/'}
-              onClick={() => {
+              onClick={(e) => {
+                if (item.to === '#') {
+                  e.preventDefault();
+                  return;
+                }
                 if (item.to === '/') {
                   window.dispatchEvent(new CustomEvent('foodie:reset-home-view'));
                 }

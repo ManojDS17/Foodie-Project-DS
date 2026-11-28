@@ -1,123 +1,289 @@
+import base64
+import io
+import re
 import secrets
-import collections
-import time
-import os
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, HTTPException, status, Depends
+from typing import Optional
+
+import jwt
+import pyotp
+import qrcode
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+
+from ..auth import (
+    DUMMY_PASSWORD_HASH,
+    JWT_ALGORITHM,
+    JWT_SECRET,
+    create_access_token,
+    get_client_ip,
+    get_current_user,
+    get_password_hash,
+    hash_token,
+    hash_user_agent,
+    issue_session_token,
+    resolve_effective_timeout,
+    revoke_all_user_sessions,
+    revoke_user_session,
+    verify_password,
+)
 from ..database import get_db_cursor
-from ..schemas import LoginRequest, LoginResponse, UserResponse, ForgotPasswordRequest, ResetPasswordRequest
-from ..auth import verify_password, create_access_token, get_current_user, get_password_hash
 from ..email_service import send_password_reset_email
+from ..schemas import (
+    ForgotPasswordRequest,
+    LoginRequest,
+    LoginResponse,
+    ResetPasswordRequest,
+    SetInitialPasswordRequest,
+    TwoFactorLoginVerifyRequest,
+    TwoFactorSetupResponse,
+    TwoFactorVerifySetupRequest,
+    UserResponse,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
-_FAILED_LOGINS = collections.defaultdict(list)
-_FORGOT_REQUESTS = collections.defaultdict(list)
-
-MAX_FAILED_LOGINS = 5
+MAX_FAILED_LOGINS_PER_IP = 5
+MAX_FAILED_LOGINS_PER_EMAIL = 15
 LOCKOUT_WINDOW_SECONDS = 900
 
-MAX_FORGOT_REQUESTS = 3
+MAX_FORGOT_PER_EMAIL_IP = 3
+MAX_FORGOT_PER_IP = 10
 FORGOT_WINDOW_SECONDS = 600
 
-def _is_login_rate_limited(email: str) -> bool:
-    now = time.time()
-    _FAILED_LOGINS[email] = [t for t in _FAILED_LOGINS[email] if now - t < LOCKOUT_WINDOW_SECONDS]
-    return len(_FAILED_LOGINS[email]) >= MAX_FAILED_LOGINS
+MAX_OTP_ATTEMPTS = 5
+OTP_WINDOW_SECONDS = 600
 
-def _record_failed_login(email: str):
-    _FAILED_LOGINS[email].append(time.time())
 
-def _clear_failed_logins(email: str):
-    _FAILED_LOGINS.pop(email, None)
+def _count_rate_events(cur, rate_key: str, window_seconds: int) -> int:
+    cur.execute(
+        "DELETE FROM rate_limit_events WHERE rate_key = %s AND created_at < CURRENT_TIMESTAMP - (%s * INTERVAL '1 second');",
+        (rate_key, window_seconds),
+    )
+    cur.execute("SELECT COUNT(*) FROM rate_limit_events WHERE rate_key = %s;", (rate_key,))
+    return int(cur.fetchone()[0])
 
-def _is_forgot_rate_limited(email: str) -> bool:
-    now = time.time()
-    _FORGOT_REQUESTS[email] = [t for t in _FORGOT_REQUESTS[email] if now - t < FORGOT_WINDOW_SECONDS]
-    return len(_FORGOT_REQUESTS[email]) >= MAX_FORGOT_REQUESTS
 
-def _record_forgot_request(email: str):
-    _FORGOT_REQUESTS[email].append(time.time())
+def _record_rate_event(cur, rate_key: str) -> None:
+    cur.execute("INSERT INTO rate_limit_events (rate_key) VALUES (%s);", (rate_key,))
+
+
+def _clear_rate_events(cur, *rate_keys: str) -> None:
+    if not rate_keys:
+        return
+    cur.execute("DELETE FROM rate_limit_events WHERE rate_key = ANY(%s);", (list(rate_keys),))
+
+
+def _is_login_rate_limited(cur, email: str, client_ip: str) -> bool:
+    per_ip_count = _count_rate_events(cur, f"login:{email}:{client_ip}", LOCKOUT_WINDOW_SECONDS)
+    if per_ip_count >= MAX_FAILED_LOGINS_PER_IP:
+        return True
+    per_email_count = _count_rate_events(cur, f"login_email:{email}", LOCKOUT_WINDOW_SECONDS)
+    return per_email_count >= MAX_FAILED_LOGINS_PER_EMAIL
+
+
+def _is_forgot_rate_limited(cur, email: str, client_ip: str) -> bool:
+    per_pair = _count_rate_events(cur, f"forgot:{email}:{client_ip}", FORGOT_WINDOW_SECONDS)
+    if per_pair >= MAX_FORGOT_PER_EMAIL_IP:
+        return True
+    per_ip = _count_rate_events(cur, f"forgot_ip:{client_ip}", FORGOT_WINDOW_SECONDS)
+    return per_ip >= MAX_FORGOT_PER_IP
+
+
+def _is_otp_rate_limited(cur, user_id: str) -> bool:
+    return _count_rate_events(cur, f"otp:{user_id}", OTP_WINDOW_SECONDS) >= MAX_OTP_ATTEMPTS
+
+
+def _otp_remaining_attempts(cur, user_id: str) -> int:
+    used = _count_rate_events(cur, f"otp:{user_id}", OTP_WINDOW_SECONDS)
+    return max(0, MAX_OTP_ATTEMPTS - used)
+
+
+def find_matching_totp_counter(secret_key: str, code: str, valid_window: int = 1) -> Optional[int]:
+    """Find the exact counter step that generated the code within the valid window to prevent replay."""
+    totp = pyotp.TOTP(secret_key)
+    now = datetime.now(timezone.utc)
+    base = totp.timecode(now)
+    offsets = [0] + [off for off in range(-valid_window, valid_window + 1) if off != 0]
+    for off in offsets:
+        if pyotp.utils.strings_equal(str(code), str(totp.at(now, off))):
+            return base + off
+    return None
+
 
 @router.post("/login", response_model=LoginResponse)
-def login(payload: LoginRequest):
+def login(payload: LoginRequest, request: Request):
     email = payload.email.strip().lower()
+    client_ip = get_client_ip(request)
+    user_agent = request.headers.get("user-agent", "")
 
-    if _is_login_rate_limited(email):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many failed login attempts. For security reasons, please wait 15 minutes or reset your password."
-        )
+    err_status = None
+    err_detail = None
+    response_obj = None
 
     with get_db_cursor(commit=True) as cur:
+        if _is_login_rate_limited(cur, email, client_ip):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed login attempts. For security reasons, please wait 15 minutes or reset your password."
+            )
+
         cur.execute("SELECT * FROM users WHERE LOWER(email) = %s;", (email,))
         row = cur.fetchone()
         if not row:
-            _record_failed_login(email)
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+            verify_password(payload.password, DUMMY_PASSWORD_HASH)
+            _record_rate_event(cur, f"login:{email}:{client_ip}")
+            _record_rate_event(cur, f"login_email:{email}")
+            err_status = status.HTTP_401_UNAUTHORIZED
+            err_detail = "Invalid email or password."
+        else:
+            cols = [desc[0] for desc in cur.description]
+            user_dict = dict(zip(cols, row))
 
-        cols = [desc[0] for desc in cur.description]
-        user_dict = dict(zip(cols, row))
+            # Always verify password before checking account state to prevent pre-auth enumeration
+            password_ok = verify_password(payload.password, user_dict.get("password_hash", ""))
+            if not password_ok or user_dict.get("is_deleted"):
+                _record_rate_event(cur, f"login:{email}:{client_ip}")
+                _record_rate_event(cur, f"login_email:{email}")
+                err_status = status.HTTP_401_UNAUTHORIZED
+                err_detail = "Invalid email or password."
+            elif not user_dict.get("is_active"):
+                err_status = status.HTTP_403_FORBIDDEN
+                err_detail = "This account has been deactivated."
+            else:
+                _clear_rate_events(cur, f"login:{email}:{client_ip}", f"login_email:{email}")
 
-        if user_dict.get("is_deleted"):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="This account has been deleted.")
+                if user_dict.get("role") == "OPERATOR" and user_dict.get("organization_id"):
+                    cur.execute("""
+                        SELECT count(*) FROM users
+                        WHERE organization_id = %s AND role = 'SITE_ADMIN' AND is_active IS TRUE AND (is_deleted IS NOT TRUE);
+                    """, (user_dict["organization_id"],))
+                    if cur.fetchone()[0] == 0:
+                        err_status = status.HTTP_403_FORBIDDEN
+                        err_detail = "Client administrator account is inactive or removed. Operator access is temporarily suspended."
 
-        if not user_dict.get("is_active"):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account has been deactivated.")
+                if not err_status:
+                    user_dict["company_name"] = None
+                    user_dict["client_code"] = None
+                    if user_dict.get("organization_id"):
+                        cur.execute(
+                            "SELECT company_name, client_code, is_active, status FROM organizations WHERE id = %s AND (is_deleted IS NOT TRUE);",
+                            (user_dict["organization_id"],),
+                        )
+                        org_row = cur.fetchone()
+                        if not org_row or org_row[2] is False or str(org_row[3]).lower() in ("inactive", "archived"):
+                            err_status = status.HTTP_403_FORBIDDEN
+                            err_detail = "Your company account is inactive. Please contact your administrator."
+                        else:
+                            user_dict["company_name"] = org_row[0]
+                            user_dict["client_code"] = org_row[1]
 
-        if not verify_password(payload.password, user_dict.get("password_hash", "")):
-            _record_failed_login(email)
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+                if not err_status:
+                    is_first_login = user_dict.get("last_login_at") is None
+                    cur.execute("""
+                        INSERT INTO login_audit_logs (
+                            user_id, email, role, organization_id, invited_by_user_id, invited_by_org_id,
+                            is_first_login, ip_address, user_agent, login_timestamp
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                    """, (
+                        user_dict["id"],
+                        user_dict["email"],
+                        user_dict["role"],
+                        user_dict.get("organization_id"),
+                        user_dict.get("created_by"),
+                        user_dict.get("organization_id"),
+                        is_first_login,
+                        client_ip,
+                        user_agent,
+                    ))
 
-        _clear_failed_logins(email)
+                    cur.execute("UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = %s;", (user_dict["id"],))
 
-        if user_dict.get("role") == "OPERATOR" and user_dict.get("organization_id"):
-            cur.execute("""
-                SELECT count(*) FROM users
-                WHERE organization_id = %s AND role = 'SITE_ADMIN' AND is_active IS TRUE AND (is_deleted IS NOT TRUE);
-            """, (user_dict["organization_id"],))
-            active_admin_count = cur.fetchone()[0]
-            if active_admin_count == 0:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Client administrator account is inactive or removed. Operator access is temporarily suspended."
-                )
+                    must_change = bool(user_dict.get("must_change_password"))
+                    two_fa_enabled = bool(user_dict.get("two_factor_enabled"))
+                    two_fa_setup_required = bool(user_dict.get("two_factor_setup_required"))
 
-        cur.execute("UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = %s;", (user_dict["id"],))
+                    if must_change:
+                        token = issue_session_token(cur, user_dict, request, must_change_password=True)
+                        user_dict.pop("password_hash", None)
+                        user_dict["id"] = str(user_dict["id"])
+                        if user_dict.get("organization_id"):
+                            user_dict["organization_id"] = str(user_dict["organization_id"])
+                        response_obj = LoginResponse(
+                            token=token,
+                            user=UserResponse(**user_dict),
+                            must_change_password=True,
+                            requires_2fa=False,
+                            requires_2fa_setup=False,
+                            temp_token=None,
+                        )
+                    elif two_fa_setup_required and not two_fa_enabled:
+                        token = issue_session_token(cur, user_dict, request)
+                        user_dict.pop("password_hash", None)
+                        user_dict["id"] = str(user_dict["id"])
+                        if user_dict.get("organization_id"):
+                            user_dict["organization_id"] = str(user_dict["organization_id"])
+                        response_obj = LoginResponse(
+                            token=token,
+                            user=UserResponse(**user_dict),
+                            must_change_password=False,
+                            requires_2fa=False,
+                            requires_2fa_setup=True,
+                            temp_token=None,
+                        )
+                    else:
+                        is_device_trusted = False
+                        if two_fa_enabled and payload.trust_device_token:
+                            try:
+                                dt_payload = jwt.decode(payload.trust_device_token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+                                expected_ua = hash_user_agent(user_agent)
+                                token_ua = dt_payload.get("ua_hash")
+                                if (
+                                    dt_payload.get("type") == "trusted_device"
+                                    and str(dt_payload.get("user_id")) == str(user_dict["id"])
+                                    and int(dt_payload.get("token_version", 1)) == int(user_dict.get("token_version") or 1)
+                                    and (not token_ua or token_ua == expected_ua)
+                                ):
+                                    is_device_trusted = True
+                            except jwt.PyJWTError:
+                                is_device_trusted = False
 
-        user_dict["company_name"] = None
-        user_dict["client_code"] = None
-        if user_dict.get("organization_id"):
-            cur.execute("SELECT company_name, client_code, is_active, status FROM organizations WHERE id = %s AND (is_deleted IS NOT TRUE);", (user_dict["organization_id"],))
-            org_row = cur.fetchone()
-            if not org_row or org_row[2] is False or str(org_row[3]).lower() in ('inactive', 'archived'):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Your company account is inactive. Please contact your administrator."
-                )
-            user_dict["company_name"] = org_row[0]
-            user_dict["client_code"] = org_row[1]
+                        if two_fa_enabled and not is_device_trusted:
+                            temp_token = create_access_token(
+                                {
+                                    "id": str(user_dict["id"]),
+                                    "email": user_dict["email"],
+                                    "type": "2fa_challenge",
+                                    "token_version": user_dict.get("token_version", 1),
+                                },
+                                expires_delta=timedelta(minutes=10),
+                            )
+                            response_obj = LoginResponse(
+                                token=None,
+                                user=None,
+                                must_change_password=False,
+                                requires_2fa=True,
+                                requires_2fa_setup=False,
+                                temp_token=temp_token,
+                            )
+                        else:
+                            token = issue_session_token(cur, user_dict, request)
+                            user_dict.pop("password_hash", None)
+                            user_dict["id"] = str(user_dict["id"])
+                            if user_dict.get("organization_id"):
+                                user_dict["organization_id"] = str(user_dict["organization_id"])
+                            response_obj = LoginResponse(
+                                token=token,
+                                user=UserResponse(**user_dict),
+                                must_change_password=False,
+                                requires_2fa=False,
+                                requires_2fa_setup=False,
+                                temp_token=None,
+                            )
 
-        token_data = {
-            "id": str(user_dict["id"]),
-            "email": user_dict["email"],
-            "role": user_dict["role"],
-            "first_name": user_dict["first_name"],
-            "last_name": user_dict["last_name"],
-            "organization_id": str(user_dict["organization_id"]) if user_dict.get("organization_id") else None,
-            "company_name": user_dict.get("company_name"),
-            "client_code": user_dict.get("client_code"),
-            "assigned_site_id": None,
-            "token_version": user_dict.get("token_version", 1),
-        }
-        token = create_access_token(token_data)
+    if err_status:
+        raise HTTPException(status_code=err_status, detail=err_detail)
+    return response_obj
 
-        user_dict.pop("password_hash", None)
-        user_dict["id"] = str(user_dict["id"])
-        if user_dict.get("organization_id"):
-            user_dict["organization_id"] = str(user_dict["organization_id"])
-
-        return LoginResponse(token=token, user=UserResponse(**user_dict))
 
 @router.get("/me", response_model=UserResponse)
 def get_me(current_user: dict = Depends(get_current_user)):
@@ -135,52 +301,74 @@ def get_me(current_user: dict = Depends(get_current_user)):
                 user_dict["client_code"] = org_row[1]
     return UserResponse(**user_dict)
 
+
+@router.post("/heartbeat")
+def session_heartbeat(current_user: dict = Depends(get_current_user)):
+    """Record active session activity and return the user's current effective timeout."""
+    with get_db_cursor(commit=True) as cur:
+        session_id = current_user.get("session_id")
+        if session_id:
+            cur.execute("UPDATE user_sessions SET last_activity_at = CURRENT_TIMESTAMP WHERE id = %s;", (str(session_id),))
+        effective_timeout = resolve_effective_timeout(cur, current_user)
+        return {"ok": True, "effective_timeout_minutes": effective_timeout}
+
+
 @router.post("/logout")
 def logout(current_user: dict = Depends(get_current_user)):
-    """Invalidates active session tokens server-side by incrementing user's token_version."""
-    with get_db_cursor(commit=True) as cur:
-        cur.execute("UPDATE users SET token_version = token_version + 1 WHERE id = %s;", (current_user["id"],))
+    """Revoke only the active session while keeping other devices and 30-day device trust intact."""
+    session_id = current_user.get("session_id")
+    if session_id:
+        with get_db_cursor(commit=True) as cur:
+            revoke_user_session(cur, session_id)
     return {"message": "Successfully logged out. Session invalidated."}
 
-@router.post("/forgot-password")
-def forgot_password(payload: ForgotPasswordRequest):
-    email = payload.email.strip().lower()
 
-    if _is_forgot_rate_limited(email):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many password reset requests. Please wait 10 minutes before requesting another reset email."
-        )
+@router.post("/forgot-password")
+def forgot_password(payload: ForgotPasswordRequest, request: Request):
+    email = payload.email.strip().lower()
+    client_ip = get_client_ip(request)
+    generic_response = {
+        "success": True,
+        "message": "If an account is registered with that email address, a password reset link has been sent.",
+        "email": email,
+        "expires_in_minutes": 30,
+    }
 
     with get_db_cursor(commit=True) as cur:
-        cur.execute("SELECT id, first_name, last_name, is_active FROM users WHERE LOWER(email) = %s;", (email,))
-        row = cur.fetchone()
-        if not row:
+        if _is_forgot_rate_limited(cur, email, client_ip):
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="No account found with this email address. Please check and try again."
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many password reset requests. Please wait 10 minutes before requesting another reset email."
             )
 
-        user_id, first_name, last_name, is_active = row
-        if not is_active:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account has been deactivated.")
+        _record_rate_event(cur, f"forgot:{email}:{client_ip}")
+        _record_rate_event(cur, f"forgot_ip:{client_ip}")
 
-        token = secrets.token_urlsafe(32)
+        cur.execute(
+            "SELECT id, first_name, last_name, is_active FROM users WHERE LOWER(email) = %s AND (is_deleted IS NOT TRUE);",
+            (email,),
+        )
+        row = cur.fetchone()
+        if not row or not row[3]:
+            return generic_response
+
+        user_id, first_name, last_name, _ = row
+        raw_token = secrets.token_urlsafe(32)
+        hashed_token = hash_token(raw_token)
         expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
 
         cur.execute("""
-            UPDATE users 
-            SET reset_token = %s, reset_token_expires_at = %s 
+            UPDATE users
+            SET reset_token = %s, reset_token_expires_at = %s
             WHERE id = %s;
-        """, (token, expires_at, user_id))
+        """, (hashed_token, expires_at, user_id))
 
         recipient_name = f"{first_name} {last_name}".strip()
-        email_result = send_password_reset_email(to_email=email, token=token, recipient_name=recipient_name)
-
+        email_result = send_password_reset_email(to_email=email, token=raw_token, recipient_name=recipient_name)
         if not email_result.get("sent"):
             cur.execute("""
-                UPDATE users 
-                SET reset_token = NULL, reset_token_expires_at = NULL 
+                UPDATE users
+                SET reset_token = NULL, reset_token_expires_at = NULL
                 WHERE id = %s;
             """, (user_id,))
             raise HTTPException(
@@ -188,50 +376,51 @@ def forgot_password(payload: ForgotPasswordRequest):
                 detail=f"Failed to deliver password reset email. Error: {email_result.get('error', 'Mail server error')}"
             )
 
-        _record_forgot_request(email)
+        return generic_response
 
-        return {
-            "success": True,
-            "message": "Password reset link sent to your email",
-            "email": email,
-            "expires_in_minutes": 30
-        }
 
 @router.post("/verify-reset-token")
 def verify_reset_token(payload: dict):
     token = payload.get("token")
-    if not token:
+    if not token or not isinstance(token, str):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Token is required.")
 
+    hashed_token = hash_token(token.strip())
     with get_db_cursor(commit=False) as cur:
         cur.execute("""
-            SELECT id, email, reset_token_expires_at 
-            FROM users 
-            WHERE reset_token = %s;
-        """, (token,))
+            SELECT id, email, reset_token_expires_at
+            FROM users
+            WHERE reset_token = %s AND (is_deleted IS NOT TRUE);
+        """, (hashed_token,))
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired password reset link.")
 
-        user_id, email, expires_at = row
+        _, email, expires_at = row
         if expires_at and expires_at < datetime.now(timezone.utc):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This link has expired. Please request a new one or contact your administrator.")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This link has expired. Please request a new one or contact your administrator."
+            )
 
         return {"valid": True, "email": email}
 
+
 @router.post("/reset-password")
 def reset_password(payload: ResetPasswordRequest):
+    hashed_token = hash_token(payload.token.strip())
     with get_db_cursor(commit=True) as cur:
         cur.execute("""
-            SELECT id, email, reset_token_expires_at, password_hash, is_active 
-            FROM users 
-            WHERE reset_token = %s;
-        """, (payload.token,))
+            SELECT id, email, reset_token_expires_at, password_hash, is_active,
+                   must_change_password, two_factor_enabled
+            FROM users
+            WHERE reset_token = %s AND (is_deleted IS NOT TRUE);
+        """, (hashed_token,))
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired reset token.")
 
-        user_id, email, expires_at, current_hash, is_active = row
+        user_id, email, expires_at, current_hash, is_active, must_change, two_fa_enabled = row
         if not is_active:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account has been deactivated.")
 
@@ -245,15 +434,377 @@ def reset_password(payload: ResetPasswordRequest):
             )
 
         new_hash = get_password_hash(payload.new_password)
+        require_2fa_setup = bool(must_change) and not bool(two_fa_enabled)
 
         cur.execute("""
-            UPDATE users 
-            SET password_hash = %s, reset_token = NULL, reset_token_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+            UPDATE users
+            SET password_hash = %s,
+                must_change_password = FALSE,
+                two_factor_setup_required = CASE WHEN %s THEN TRUE ELSE two_factor_setup_required END,
+                token_version = token_version + 1,
+                reset_token = NULL,
+                reset_token_expires_at = NULL,
+                updated_at = CURRENT_TIMESTAMP
             WHERE id = %s;
-        """, (new_hash, user_id))
+        """, (new_hash, require_2fa_setup, user_id))
 
-        _clear_failed_logins(email)
+        revoke_all_user_sessions(cur, str(user_id))
+        _clear_rate_events(cur, f"login_email:{email}")
 
         return {"success": True, "message": "Password has been updated successfully."}
 
 
+@router.post("/set-initial-password")
+def set_initial_password(
+    payload: SetInitialPasswordRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    new_pwd = payload.new_password.strip()
+    confirm_pwd = payload.confirm_password.strip()
+
+    if new_pwd != confirm_pwd:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Passwords do not match.")
+
+    with get_db_cursor(commit=True) as cur:
+        cur.execute("SELECT password_hash, two_factor_enabled FROM users WHERE id = %s;", (current_user["id"],))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User account not found.")
+
+        current_hash = row[0]
+        already_has_2fa = bool(row[1])
+
+        if verify_password(new_pwd, current_hash):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="New password cannot be the same as your temporary password. Please choose a different password."
+            )
+
+        new_hash = get_password_hash(new_pwd)
+
+        cur.execute("""
+            UPDATE users
+            SET password_hash = %s,
+                must_change_password = FALSE,
+                two_factor_setup_required = %s,
+                token_version = token_version + 1,
+                reset_token = NULL,
+                reset_token_expires_at = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            RETURNING token_version;
+        """, (new_hash, not already_has_2fa, current_user["id"]))
+        new_token_version = cur.fetchone()[0]
+
+        revoke_all_user_sessions(cur, str(current_user["id"]))
+
+        if already_has_2fa:
+            temp_token = create_access_token(
+                {
+                    "id": str(current_user["id"]),
+                    "email": current_user["email"],
+                    "type": "2fa_challenge",
+                    "token_version": new_token_version,
+                },
+                expires_delta=timedelta(minutes=10),
+            )
+            return {
+                "success": True,
+                "token": None,
+                "requires_2fa": True,
+                "requires_2fa_setup": False,
+                "temp_token": temp_token,
+                "message": "Password updated. Please enter your two-factor verification code to complete sign in.",
+            }
+
+        user_session_info = current_user.copy()
+        user_session_info["token_version"] = new_token_version
+        user_session_info["company_name"] = None
+        user_session_info["client_code"] = None
+        if user_session_info.get("organization_id"):
+            cur.execute("SELECT company_name, client_code FROM organizations WHERE id = %s;", (user_session_info["organization_id"],))
+            org_row = cur.fetchone()
+            if org_row:
+                user_session_info["company_name"] = org_row[0]
+                user_session_info["client_code"] = org_row[1]
+
+        new_token = issue_session_token(cur, user_session_info, request)
+
+    return {
+        "success": True,
+        "token": new_token,
+        "requires_2fa": False,
+        "requires_2fa_setup": True,
+        "message": "Password updated successfully.",
+    }
+
+
+@router.get("/2fa/setup", response_model=TwoFactorSetupResponse)
+def get_2fa_setup(current_user: dict = Depends(get_current_user)):
+    with get_db_cursor(commit=True) as cur:
+        cur.execute("SELECT secret_key, is_enabled FROM user_two_factor WHERE user_id = %s;", (current_user["id"],))
+        row = cur.fetchone()
+        if row and row[1]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Two-factor authentication is already active and verified for this account."
+            )
+        elif row:
+            secret_key = row[0]
+        else:
+            secret_key = pyotp.random_base32()
+            cur.execute("""
+                INSERT INTO user_two_factor (user_id, secret_key, is_enabled)
+                VALUES (%s, %s, FALSE)
+                ON CONFLICT (user_id) DO NOTHING;
+            """, (current_user["id"], secret_key))
+            cur.execute("SELECT secret_key FROM user_two_factor WHERE user_id = %s;", (current_user["id"],))
+            secret_key = cur.fetchone()[0]
+
+    totp = pyotp.TOTP(secret_key)
+    uri = totp.provisioning_uri(name=current_user["email"], issuer_name="Foodie Composter")
+
+    img = qrcode.make(uri)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    data_uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("utf-8")
+
+    clean_secret = secret_key.replace(" ", "").upper()
+    formatted_secret = " ".join([clean_secret[i:i+4] for i in range(0, len(clean_secret), 4)])
+
+    return TwoFactorSetupResponse(secret_key=formatted_secret, qr_code=data_uri)
+
+
+@router.post("/2fa/verify-setup")
+def verify_2fa_setup(
+    payload: TwoFactorVerifySetupRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    clean_code = re.sub(r"\D", "", payload.code)
+    if len(clean_code) != 6:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Verification code must be exactly 6 digits.")
+
+    user_id_str = str(current_user["id"])
+    err_status = None
+    err_detail = None
+    device_trust_token = None
+
+    with get_db_cursor(commit=True) as cur:
+        if _is_otp_rate_limited(cur, user_id_str):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many invalid verification attempts. Please wait 10 minutes before trying again."
+            )
+
+        cur.execute("SELECT secret_key, is_enabled, last_verified_counter FROM user_two_factor WHERE user_id = %s;", (current_user["id"],))
+        row = cur.fetchone()
+        if not row:
+            err_status = status.HTTP_400_BAD_REQUEST
+            err_detail = "2FA setup session not found. Please reload setup."
+        else:
+            secret_key, is_enabled, last_counter = row[0], row[1], row[2]
+            if is_enabled:
+                err_status = status.HTTP_400_BAD_REQUEST
+                err_detail = "Two-factor authentication is already active for this account."
+            else:
+                matched_counter = find_matching_totp_counter(secret_key, clean_code, valid_window=1)
+                if matched_counter is not None and last_counter is not None and matched_counter <= last_counter:
+                    err_status = status.HTTP_400_BAD_REQUEST
+                    err_detail = "This verification code has already been used. Please wait for the next 30-second code."
+                elif matched_counter is None:
+                    _record_rate_event(cur, f"otp:{user_id_str}")
+                    remaining = _otp_remaining_attempts(cur, user_id_str)
+                    detail_msg = "Invalid verification code. Please check your authenticator app and try again."
+                    if 0 < remaining <= 2:
+                        detail_msg += f" ({remaining} attempt(s) remaining before lock)."
+                    err_status = status.HTTP_400_BAD_REQUEST
+                    err_detail = detail_msg
+                else:
+                    _clear_rate_events(cur, f"otp:{user_id_str}")
+                    cur.execute("""
+                        UPDATE user_two_factor
+                        SET is_enabled = TRUE,
+                            enabled_at = CURRENT_TIMESTAMP,
+                            last_verified_at = CURRENT_TIMESTAMP,
+                            last_verified_counter = %s,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE user_id = %s
+                          AND (last_verified_counter IS NULL OR last_verified_counter < %s)
+                        RETURNING id;
+                    """, (matched_counter, current_user["id"], matched_counter))
+                    if not cur.fetchone():
+                        err_status = status.HTTP_400_BAD_REQUEST
+                        err_detail = "This verification code has already been consumed. Please wait for the next 30-second code."
+                    else:
+                        cur.execute("""
+                            UPDATE users
+                            SET two_factor_enabled = TRUE,
+                                two_factor_setup_required = FALSE,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE id = %s;
+                        """, (current_user["id"],))
+
+                        user_agent = request.headers.get("user-agent", "")
+                        device_trust_token = create_access_token(
+                            {
+                                "user_id": user_id_str,
+                                "type": "trusted_device",
+                                "token_version": int(current_user.get("token_version") or 1),
+                                "ua_hash": hash_user_agent(user_agent),
+                            },
+                            expires_delta=timedelta(days=30),
+                        )
+
+    if err_status:
+        raise HTTPException(status_code=err_status, detail=err_detail)
+
+    return {
+        "success": True,
+        "message": "Two-factor authentication verified and enabled successfully.",
+        "device_trust_token": device_trust_token,
+    }
+
+
+@router.post("/2fa/verify-login", response_model=LoginResponse)
+def verify_2fa_login(payload: TwoFactorLoginVerifyRequest, request: Request):
+    try:
+        token_payload = jwt.decode(payload.temp_token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        if token_payload.get("type") != "2fa_challenge":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid token challenge type.")
+        user_id = token_payload.get("id")
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Verification session has expired. Please sign in again.")
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid authentication challenge token.")
+
+    clean_code = re.sub(r"\D", "", payload.code)
+    if len(clean_code) != 6:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Verification code must be exactly 6 digits.")
+
+    err_status = None
+    err_detail = None
+    response_obj = None
+
+    with get_db_cursor(commit=True) as cur:
+        cur.execute("""
+            SELECT u.id, u.organization_id, u.email, u.first_name, u.last_name, u.role,
+                   u.phone_number, u.is_active, u.is_deleted, u.token_version, u.must_change_password,
+                   u.two_factor_enabled, u.two_factor_setup_required, u.created_by,
+                   utf.secret_key, utf.is_enabled, utf.last_verified_counter
+            FROM users u
+            LEFT JOIN user_two_factor utf ON u.id = utf.user_id
+            WHERE u.id::text = %s;
+        """, (str(user_id),))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User account not found.")
+
+        cols = [desc[0] for desc in cur.description]
+        user_dict = dict(zip(cols, row))
+
+        raw_token_version = token_payload.get("token_version")
+        challenge_version = int(raw_token_version) if raw_token_version is not None else 1
+        db_version = int(user_dict.get("token_version") or 1)
+
+        if user_dict.get("is_deleted") or not user_dict.get("is_active"):
+            err_status = status.HTTP_401_UNAUTHORIZED
+            err_detail = "User account is inactive or unavailable."
+        elif challenge_version != db_version:
+            err_status = status.HTTP_401_UNAUTHORIZED
+            err_detail = "Authentication challenge has been invalidated or session revoked. Please sign in again."
+        elif _is_otp_rate_limited(cur, str(user_id)):
+            err_status = status.HTTP_429_TOO_MANY_REQUESTS
+            err_detail = "Too many invalid verification attempts. For security reasons, this challenge session is locked. Please wait 10 minutes or sign in again."
+        elif not user_dict.get("is_enabled") or not user_dict.get("secret_key"):
+            err_status = status.HTTP_400_BAD_REQUEST
+            err_detail = "Two-factor authentication is not active for this account."
+        else:
+            matched_counter = find_matching_totp_counter(user_dict["secret_key"], clean_code, valid_window=1)
+            last_counter = user_dict.get("last_verified_counter")
+            if matched_counter is not None and last_counter is not None and matched_counter <= last_counter:
+                err_status = status.HTTP_400_BAD_REQUEST
+                err_detail = "This verification code has already been used. Please wait for the next 30-second code from your authenticator app."
+            elif matched_counter is None:
+                _record_rate_event(cur, f"otp:{str(user_id)}")
+                remaining = _otp_remaining_attempts(cur, str(user_id))
+                detail_msg = "Invalid verification code. Please check your authenticator app and try again."
+                if 0 < remaining <= 2:
+                    detail_msg += f" ({remaining} attempt(s) remaining before session lock)."
+                err_status = status.HTTP_400_BAD_REQUEST
+                err_detail = detail_msg
+            else:
+                _clear_rate_events(cur, f"otp:{str(user_id)}")
+                cur.execute("""
+                    UPDATE user_two_factor
+                    SET last_verified_at = CURRENT_TIMESTAMP,
+                        last_verified_counter = %s
+                    WHERE user_id = %s
+                      AND (last_verified_counter IS NULL OR last_verified_counter < %s)
+                    RETURNING id;
+                """, (matched_counter, user_id, matched_counter))
+                if not cur.fetchone():
+                    err_status = status.HTTP_400_BAD_REQUEST
+                    err_detail = "This verification code has already been consumed. Please wait for the next 30-second code from your authenticator app."
+                else:
+                    client_ip = get_client_ip(request)
+                    user_agent = request.headers.get("user-agent", "")
+                    cur.execute("""
+                        INSERT INTO login_audit_logs (
+                            user_id, email, role, organization_id, invited_by_user_id, invited_by_org_id,
+                            is_first_login, ip_address, user_agent, login_timestamp
+                        ) VALUES (%s, %s, %s, %s, %s, %s, FALSE, %s, %s, CURRENT_TIMESTAMP);
+                    """, (
+                        user_dict["id"],
+                        user_dict["email"],
+                        user_dict["role"],
+                        user_dict.get("organization_id"),
+                        user_dict.get("created_by"),
+                        user_dict.get("organization_id"),
+                        client_ip,
+                        user_agent,
+                    ))
+
+                    user_dict["company_name"] = None
+                    user_dict["client_code"] = None
+                    if user_dict.get("organization_id"):
+                        cur.execute("SELECT company_name, client_code FROM organizations WHERE id = %s;", (user_dict["organization_id"],))
+                        org_row = cur.fetchone()
+                        if org_row:
+                            user_dict["company_name"] = org_row[0]
+                            user_dict["client_code"] = org_row[1]
+
+                    full_token = issue_session_token(cur, user_dict, request)
+
+                    device_trust_token = None
+                    if payload.trust_device:
+                        device_trust_token = create_access_token(
+                            {
+                                "user_id": str(user_dict["id"]),
+                                "type": "trusted_device",
+                                "token_version": db_version,
+                                "ua_hash": hash_user_agent(user_agent),
+                            },
+                            expires_delta=timedelta(days=30),
+                        )
+
+                    user_dict.pop("password_hash", None)
+                    user_dict.pop("secret_key", None)
+                    user_dict["id"] = str(user_dict["id"])
+                    if user_dict.get("organization_id"):
+                        user_dict["organization_id"] = str(user_dict["organization_id"])
+
+                    response_obj = LoginResponse(
+                        token=full_token,
+                        user=UserResponse(**user_dict),
+                        must_change_password=False,
+                        requires_2fa=False,
+                        requires_2fa_setup=False,
+                        temp_token=None,
+                        device_trust_token=device_trust_token,
+                    )
+
+    if err_status:
+        raise HTTPException(status_code=err_status, detail=err_detail)
+    return response_obj
