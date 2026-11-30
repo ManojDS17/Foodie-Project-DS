@@ -9,6 +9,7 @@ import { MachineListToolbar } from '../components/machines/MachineListToolbar';
 import { MachineTable } from '../components/machines/MachineTable';
 import { useMachinesList } from '../components/machines/useMachinesList';
 import { Button } from '../components/common/ui';
+import { Skeleton } from '../components/common/Skeleton';
 import { Toast, LoadErrorBanner } from '../components/common/Toast';
 import type { Machine } from '../types';
 
@@ -23,7 +24,11 @@ export const MachinesPage: React.FC = () => {
   const [editingMachine, setEditingMachine] = useState<Machine | null>(null);
   const [deletingMachine, setDeletingMachine] = useState<Machine | null>(null);
 
-  const list = useMachinesList({ isOem, onToast: setToast });
+  const list = useMachinesList({
+    isOem,
+    pauseRefresh: Boolean(isAddMachineOpen || editingMachine || deletingMachine),
+    onToast: setToast,
+  });
   const { targetMachineParam, setSelectedMachine, setSearchParams } = list;
 
   const [prevTargetParam, setPrevTargetParam] = useState<string | null>(targetMachineParam);
@@ -155,16 +160,24 @@ export const MachinesPage: React.FC = () => {
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
         <div className="bg-white rounded-xl border border-border-subtle p-4 flex items-center shadow-xs">
-          <span className="text-2xl font-extrabold text-foreground tracking-tight">
-            {list.totalCount}
-          </span>
+          {list.isLoading && list.totalCount === 0 ? (
+            <Skeleton className="h-7 w-8 my-0.5" />
+          ) : (
+            <span className="text-2xl font-extrabold text-foreground tracking-tight">
+              {list.totalCount}
+            </span>
+          )}
           <span className="text-xs text-foreground-muted font-medium ml-2.5">Machines</span>
         </div>
 
         <div className="bg-white rounded-xl border border-border-subtle p-4 flex items-center shadow-xs">
-          <span className="text-2xl font-extrabold text-foreground tracking-tight">
-            {list.runningCount}
-          </span>
+          {list.isLoading && list.totalCount === 0 ? (
+            <Skeleton className="h-7 w-8 my-0.5" />
+          ) : (
+            <span className="text-2xl font-extrabold text-foreground tracking-tight">
+              {list.runningCount}
+            </span>
+          )}
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-status-running-bg text-status-running-text border border-status-running-dot/30 ml-2.5">
             <span className="w-1.5 h-1.5 rounded-full bg-status-running-dot" />
             <span>Running</span>
@@ -172,9 +185,13 @@ export const MachinesPage: React.FC = () => {
         </div>
 
         <div className="bg-white rounded-xl border border-border-subtle p-4 flex items-center shadow-xs">
-          <span className="text-2xl font-extrabold text-foreground tracking-tight">
-            {list.idleCount}
-          </span>
+          {list.isLoading && list.totalCount === 0 ? (
+            <Skeleton className="h-7 w-8 my-0.5" />
+          ) : (
+            <span className="text-2xl font-extrabold text-foreground tracking-tight">
+              {list.idleCount}
+            </span>
+          )}
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-status-idle-bg text-status-idle-text border border-status-idle-dot/30 ml-2.5">
             <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
             <span>Idle</span>
@@ -182,9 +199,13 @@ export const MachinesPage: React.FC = () => {
         </div>
 
         <div className="bg-white rounded-xl border border-border-subtle p-4 flex items-center shadow-xs">
-          <span className="text-2xl font-extrabold text-foreground tracking-tight">
-            {list.maintenanceCount}
-          </span>
+          {list.isLoading && list.totalCount === 0 ? (
+            <Skeleton className="h-7 w-8 my-0.5" />
+          ) : (
+            <span className="text-2xl font-extrabold text-foreground tracking-tight">
+              {list.maintenanceCount}
+            </span>
+          )}
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-status-maint-bg text-status-maint-text border border-status-maint-dot/30 ml-2.5">
             <span className="w-1.5 h-1.5 rounded-full bg-blue-500" />
             <span>Maintenance</span>

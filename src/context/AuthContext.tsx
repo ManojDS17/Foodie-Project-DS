@@ -15,6 +15,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const userRef = useRef<User | null>(null);
   const expiresAtRef = useRef<string | null>(null);
+  const lastVerifiedAtRef = useRef<number>(0);
+  const sessionGenRef = useRef<number>(0);
+  const verifyAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     userRef.current = user;
@@ -22,30 +25,54 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [user, expiresAt]);
 
   const clearSessionState = useCallback(() => {
+    sessionGenRef.current += 1;
+    verifyAbortRef.current?.abort();
+    verifyAbortRef.current = null;
     clearLegacyAuthStorage();
+    lastVerifiedAtRef.current = 0;
     userRef.current = null;
     expiresAtRef.current = null;
     setUser(null);
     setExpiresAt(null);
+    setIsLoading(false);
   }, []);
 
   const verifySession = useCallback(
     async (signal?: AbortSignal) => {
+      verifyAbortRef.current?.abort();
+      const controller = new AbortController();
+      verifyAbortRef.current = controller;
+      const gen = sessionGenRef.current;
+
+      const onExternalAbort = () => controller.abort();
+      signal?.addEventListener('abort', onExternalAbort, { once: true });
+
       try {
-        const me = await authApi.getMe(signal);
-        if (signal?.aborted) return;
+        const me = await authApi.getMe(controller.signal);
+        if (controller.signal.aborted || gen !== sessionGenRef.current) return;
         const { expires_at, ...userData } = me;
         if (!isExpiryValid(expires_at)) {
           clearSessionState();
           return;
         }
+        lastVerifiedAtRef.current = Date.now();
         setUser(userData as User);
         setExpiresAt(expires_at || null);
       } catch (err: any) {
-        if (err?.name === 'AbortError' || signal?.aborted) return;
+        if (
+          err?.name === 'AbortError' ||
+          controller.signal.aborted ||
+          gen !== sessionGenRef.current
+        ) {
+          return;
+        }
         clearSessionState();
       } finally {
-        if (!signal?.aborted) {
+        signal?.removeEventListener('abort', onExternalAbort);
+        if (verifyAbortRef.current === controller) {
+          verifyAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && gen === sessionGenRef.current) {
           setIsLoading(false);
         }
       }
@@ -55,26 +82,34 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     const controller = new AbortController();
+    const gen = sessionGenRef.current;
     clearLegacyAuthStorage();
 
     authApi
       .getMe(controller.signal)
       .then((me) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || gen !== sessionGenRef.current) return;
         const { expires_at, ...userData } = me;
         if (!isExpiryValid(expires_at)) {
           clearSessionState();
           return;
         }
+        lastVerifiedAtRef.current = Date.now();
         setUser(userData as User);
         setExpiresAt(expires_at || null);
       })
       .catch((err: any) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (
+          err?.name === 'AbortError' ||
+          controller.signal.aborted ||
+          gen !== sessionGenRef.current
+        ) {
+          return;
+        }
         clearSessionState();
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && gen === sessionGenRef.current) {
           setIsLoading(false);
         }
       });
@@ -90,7 +125,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         clearSessionState();
         return;
       }
-      if (userRef.current) {
+      if (userRef.current && Date.now() - lastVerifiedAtRef.current >= 60_000) {
         verifySession();
       }
     };
@@ -99,19 +134,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       clearSessionState();
     };
 
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== 'foodie_auth_sync') return;
+      lastVerifiedAtRef.current = 0;
+      verifySession();
+    };
+
     window.addEventListener('focus', handleFocus);
     window.addEventListener('foodie:unauthorized', handleUnauthorized);
+    window.addEventListener('storage', handleStorage);
     return () => {
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('foodie:unauthorized', handleUnauthorized);
+      window.removeEventListener('storage', handleStorage);
     };
   }, [clearSessionState, verifySession]);
 
   const login = async (email: string, password: string, rememberMe = true): Promise<boolean> => {
+    sessionGenRef.current += 1;
+    verifyAbortRef.current?.abort();
+    verifyAbortRef.current = null;
     const res = await authApi.login(email, password, rememberMe);
     if (!isExpiryValid(res.expires_at)) {
       clearSessionState();
       throw new Error('Authentication session did not return a valid expiration.');
+    }
+    sessionGenRef.current += 1;
+    lastVerifiedAtRef.current = Date.now();
+    try {
+      localStorage.setItem('foodie_auth_sync', String(Date.now()));
+    } catch {
+      // Ignore storage access errors in restricted browser contexts.
     }
     setUser(res.user);
     setExpiresAt(res.expires_at || null);
@@ -130,6 +183,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         sessionStorage.setItem('foodie_signed_out', 'true');
       }
       authApi.logout();
+      try {
+        localStorage.setItem('foodie_auth_sync', String(Date.now()));
+      } catch {
+        // Ignore storage access errors in restricted browser contexts.
+      }
       clearSessionState();
     },
     [clearSessionState]

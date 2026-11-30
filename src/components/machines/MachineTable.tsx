@@ -1,8 +1,9 @@
 import React from 'react';
-import { Cpu, Edit2, Eye, RefreshCw } from 'lucide-react';
+import { Cpu, Edit2, Eye } from 'lucide-react';
 import { formatDate, formatMachineLocation as formatLocation } from '../../services/api';
 import type { Machine } from '../../types';
 import { PaginationBar } from '../common/RowActionMenu';
+import { ListSkeletonRows, TableSkeletonRows } from '../common/Skeleton';
 import { MachineRowActions } from './MachineRowActions';
 import { ConnectivityBadge, OperationalStatusBadge } from './MachineStatusBadges';
 
@@ -45,14 +46,19 @@ export const MachineTable: React.FC<MachineTableProps> = ({
   onPageChange,
   onRowsPerPageChange,
 }) => (
-  <div className="bg-white rounded-xl border border-border-subtle shadow-xs overflow-hidden">
+  <div
+    className="bg-white rounded-xl border border-border-subtle shadow-xs overflow-hidden"
+    aria-busy={isLoading}
+  >
+    {isLoading && (
+      <span className="sr-only" role="status" aria-live="polite">
+        Loading fleet machines from database...
+      </span>
+    )}
     <div className="md:hidden divide-y divide-surface-hover">
       {isLoading ? (
-        <div className="py-10 text-center text-foreground-muted">
-          <div className="flex items-center justify-center gap-2">
-            <RefreshCw className="w-4 h-4 animate-spin text-primary" />
-            <span>Loading fleet machines from database...</span>
-          </div>
+        <div className="px-3.5">
+          <ListSkeletonRows rows={3} />
         </div>
       ) : machines.length === 0 ? (
         <div className="py-10 text-center text-foreground-muted px-4">
@@ -143,17 +149,11 @@ export const MachineTable: React.FC<MachineTableProps> = ({
         </thead>
         <tbody className="divide-y divide-surface-hover">
           {isLoading ? (
-            <tr>
-              <td
-                colSpan={isOem || isOperator ? 8 : 7}
-                className="py-12 text-center text-foreground-muted"
-              >
-                <div className="flex items-center justify-center gap-2">
-                  <RefreshCw className="w-4 h-4 animate-spin text-primary" />
-                  <span>Loading fleet machines from database...</span>
-                </div>
-              </td>
-            </tr>
+            <TableSkeletonRows
+              rows={4}
+              columns={isOem || isOperator ? 8 : 7}
+              cellClassName="py-3.5 px-4"
+            />
           ) : machines.length === 0 ? (
             <tr>
               <td

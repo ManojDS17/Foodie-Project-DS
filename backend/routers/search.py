@@ -1,9 +1,39 @@
-from fastapi import APIRouter, Query, Depends
-from ..database import get_db_cursor
+import logging
+import psycopg2
+from fastapi import APIRouter, Query, Depends, HTTPException
+from ..database import get_db_cursor, get_telemetry_cursor
 from ..schemas import SearchResponse, SearchResultItemClient, SearchResultItemMachine
 from ..auth import get_current_user
+from ..services.telemetry_service import fetch_machine_telemetry_snapshot, has_live_telemetry_tables
 
 router = APIRouter(prefix="/api/search", tags=["Global Search"], dependencies=[Depends(get_current_user)])
+logger = logging.getLogger(__name__)
+
+def _enrich_search_machines(tel_cur, machines: list[SearchResultItemMachine]) -> None:
+    tables = has_live_telemetry_tables(tel_cur)
+    if not any(tables):
+        return
+    descriptors = [
+        {
+            "id": m.id,
+            "machine_code": m.machine_code,
+            "serial_number": m.serial_number,
+            "company_name": m.company_name,
+            "connectivity_status": m.connectivity_status,
+            "operational_status": m.status,
+        }
+        for m in machines
+    ]
+    snaps, _ = fetch_machine_telemetry_snapshot(tel_cur, descriptors, tables=tables)
+    for m in machines:
+        snap = snaps.get(m.id)
+        if not snap:
+            continue
+        m.connectivity_status = snap["connectivity_status"]
+        m.status = snap["operational_status"]
+        inside = (snap.get("telemetry") or {}).get("inside_temp")
+        m.temp = f"{inside:g}°C" if isinstance(inside, (int, float)) else None
+
 
 @router.get("", response_model=SearchResponse)
 def search_entities(
@@ -186,9 +216,16 @@ def search_entities(
                     temp=None
                 ))
 
-        return SearchResponse(
-            clients=clients,
-            machines=machines,
-            sites=[],
-            users=[]
-        )
+    if machines:
+        try:
+            with get_telemetry_cursor() as tel_cur:
+                _enrich_search_machines(tel_cur, machines)
+        except (HTTPException, psycopg2.Error, OSError) as exc:
+            logger.warning("Telemetry unavailable during search enrichment: %s", exc)
+
+    return SearchResponse(
+        clients=clients,
+        machines=machines,
+        sites=[],
+        users=[]
+    )

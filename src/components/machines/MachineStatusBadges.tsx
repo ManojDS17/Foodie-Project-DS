@@ -12,9 +12,12 @@ export const ConnectivityBadge: React.FC<ConnectivityBadgeProps> = ({
   size = 'sm',
   offlineVariant = 'neutral',
 }) => {
-  const isOnline = (connectivityStatus || '').toLowerCase() === 'online';
-  if (isOnline) {
+  const normalized = (connectivityStatus || '').trim().toLowerCase();
+  if (normalized === 'online') {
     return <StatusBadge status="running" label="Online" size={size} bordered />;
+  }
+  if (normalized === 'stale') {
+    return <StatusBadge status="pending" label="Stale" size={size} bordered />;
   }
   return (
     <StatusBadge

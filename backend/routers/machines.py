@@ -1,7 +1,9 @@
+import logging
 from typing import List, Optional
+import psycopg2
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from ..auth import get_current_user
-from ..database import get_db_cursor
+from ..database import get_db_cursor, get_telemetry_cursor
 from ..schemas import (
     MachineCreate,
     MachineModelResponse,
@@ -17,12 +19,13 @@ from ..services.machine_service import (
     compute_next_machine_code,
     create_machine_record,
     delete_machine_record,
-    get_machine_by_identifier,
+    get_machine_dict_by_identifier,
+    list_machine_dicts,
     list_machine_models,
-    list_machines,
     row_to_machine_dict,
     update_machine_record,
 )
+from ..services.telemetry_service import enrich_machine_records
 from ..services.operator_assignment_service import (
     assign_operator_to_machine,
     list_operator_assignments,
@@ -36,6 +39,17 @@ __all__ = [
 ]
 
 router = APIRouter(prefix="/api/machines", tags=["Machines"], dependencies=[Depends(get_current_user)])
+logger = logging.getLogger(__name__)
+
+
+def _try_enrich_from_telemetry_db(machine_dicts: list[dict]) -> None:
+    if not machine_dicts:
+        return
+    try:
+        with get_telemetry_cursor() as tel_cur:
+            enrich_machine_records(tel_cur, machine_dicts)
+    except (HTTPException, psycopg2.Error, OSError) as exc:
+        logger.warning("Telemetry DB unavailable during machine enrichment: %s", exc)
 
 
 @router.get("/next-code")
@@ -66,7 +80,7 @@ def get_all_machines(
     current_user: dict = Depends(get_current_user),
 ):
     with get_db_cursor() as cur:
-        return list_machines(
+        machine_dicts = list_machine_dicts(
             cur,
             response=response,
             skip=skip,
@@ -74,6 +88,8 @@ def get_all_machines(
             search=search,
             current_user=current_user,
         )
+    _try_enrich_from_telemetry_db(machine_dicts)
+    return [MachineResponse(**d) for d in machine_dicts]
 
 
 @router.get("/operator-assignments", response_model=List[OperatorMachineAssignmentResponse])
@@ -112,7 +128,9 @@ def revoke_operator_machine_assignment(
 @router.get("/{machine_id}", response_model=MachineResponse)
 def get_machine(machine_id: str, current_user: dict = Depends(get_current_user)):
     with get_db_cursor() as cur:
-        return get_machine_by_identifier(cur, machine_id=machine_id, current_user=current_user)
+        mach_dict = get_machine_dict_by_identifier(cur, machine_id=machine_id, current_user=current_user)
+    _try_enrich_from_telemetry_db([mach_dict])
+    return MachineResponse(**mach_dict)
 
 
 @router.post("", response_model=MachineResponse, status_code=status.HTTP_201_CREATED)

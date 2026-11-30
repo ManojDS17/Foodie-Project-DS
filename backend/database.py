@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -17,31 +19,190 @@ DB_PORT = int(os.getenv("DB_PORT", "5432"))
 DB_NAME = os.getenv("DB_NAME", "foodie_db")
 DB_USER = os.getenv("DB_USER", "postgres")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "")
+DB_SSLMODE = os.getenv("DB_SSLMODE", "").strip()
 
-pool = ThreadedConnectionPool(
-    minconn=1,
-    maxconn=20,
-    host=DB_HOST,
-    port=DB_PORT,
-    dbname=DB_NAME,
-    user=DB_USER,
-    password=DB_PASSWORD
-)
+_pool_kwargs = {
+    "minconn": 1,
+    "maxconn": 30,
+    "host": DB_HOST,
+    "port": DB_PORT,
+    "dbname": DB_NAME,
+    "user": DB_USER,
+    "password": DB_PASSWORD,
+}
+if DB_SSLMODE:
+    _pool_kwargs["sslmode"] = DB_SSLMODE
+
+pool = ThreadedConnectionPool(**_pool_kwargs)
+_pool_sem = threading.BoundedSemaphore(30)
+
+_telemetry_pool = None
+_telemetry_pool_lock = threading.Lock()
+_telemetry_pool_sem = threading.BoundedSemaphore(20)
+_telemetry_pool_last_error_at = 0.0
+_TELEMETRY_POOL_FAIL_COOLDOWN_SECONDS = 5.0
+
+
+def has_separate_telemetry_db() -> bool:
+    return bool(os.getenv("TELEMETRY_DB_HOST", "").strip())
+
+
+def _get_telemetry_pool(timeout: float = 15.0) -> ThreadedConnectionPool:
+    global _telemetry_pool, _telemetry_pool_last_error_at
+    if _telemetry_pool is not None:
+        return _telemetry_pool
+
+    acquired = _telemetry_pool_lock.acquire(timeout=max(timeout, 0.1))
+    if not acquired:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telemetry database connection busy. Please try again.",
+        )
+    try:
+        if _telemetry_pool is not None:
+            return _telemetry_pool
+        if (
+            _telemetry_pool_last_error_at > 0
+            and (time.monotonic() - _telemetry_pool_last_error_at) < _TELEMETRY_POOL_FAIL_COOLDOWN_SECONDS
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Telemetry database temporarily unavailable. Please try again.",
+            )
+
+        t_host = os.getenv("TELEMETRY_DB_HOST", "").strip()
+        raw_port = os.getenv("TELEMETRY_DB_PORT", "5432").strip() or "5432"
+        try:
+            t_port = int(raw_port)
+            if not (1 <= t_port <= 65535):
+                raise ValueError("Port out of range")
+        except ValueError as exc:
+            _telemetry_pool_last_error_at = time.monotonic()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Telemetry database configuration is invalid.",
+            ) from exc
+        t_name = os.getenv("TELEMETRY_DB_NAME", DB_NAME).strip()
+        t_user = os.getenv("TELEMETRY_DB_USER", DB_USER).strip()
+        t_password = os.getenv("TELEMETRY_DB_PASSWORD", DB_PASSWORD)
+        t_sslmode = os.getenv("TELEMETRY_DB_SSLMODE", DB_SSLMODE).strip()
+
+        t_kwargs = {
+            "minconn": 1,
+            "maxconn": 20,
+            "host": t_host,
+            "port": t_port,
+            "dbname": t_name,
+            "user": t_user,
+            "password": t_password,
+            "connect_timeout": max(1, min(5, int(timeout))),
+            "options": "-c default_transaction_read_only=on",
+        }
+        if t_sslmode:
+            t_kwargs["sslmode"] = t_sslmode
+
+        try:
+            _telemetry_pool = ThreadedConnectionPool(**t_kwargs)
+            _telemetry_pool_last_error_at = 0.0
+            return _telemetry_pool
+        except Exception:
+            _telemetry_pool_last_error_at = time.monotonic()
+            raise
+    finally:
+        _telemetry_pool_lock.release()
+
 
 @contextmanager
 def get_db_cursor(commit=False):
     """Context manager for acquiring a database connection and cursor from the pool."""
-    conn = pool.getconn()
+    if not _pool_sem.acquire(timeout=15):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database connection busy. Please try again.",
+        )
+    conn = None
+    broken = False
     try:
+        conn = pool.getconn()
         with conn.cursor() as cur:
             yield cur
             if commit:
                 conn.commit()
-    except Exception:
-        conn.rollback()
+    except Exception as exc:
+        broken = bool(
+            (conn is not None and conn.closed)
+            or isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
+        )
+        if conn is not None and not conn.closed and not broken:
+            try:
+                conn.rollback()
+            except Exception:
+                broken = True
         raise
     finally:
-        pool.putconn(conn)
+        try:
+            if conn is not None:
+                pool.putconn(conn, close=broken or bool(conn.closed))
+        finally:
+            _pool_sem.release()
+
+
+@contextmanager
+def get_telemetry_cursor():
+    """Acquire a strictly read-only snapshot cursor for telemetry reads (falls back to main DB when unified)."""
+    if not has_separate_telemetry_db():
+        with get_db_cursor(commit=False) as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;")
+            try:
+                yield cur
+            finally:
+                conn = getattr(cur, "connection", None)
+                if conn is not None and not conn.closed:
+                    conn.rollback()
+        return
+
+    deadline = time.monotonic() + 15.0
+    if not _telemetry_pool_sem.acquire(timeout=15):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telemetry database connection busy. Please try again.",
+        )
+    t_pool = None
+    conn = None
+    broken = False
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Telemetry database connection busy. Please try again.",
+            )
+        t_pool = _get_telemetry_pool(timeout=remaining)
+        conn = t_pool.getconn()
+        if not conn.readonly:
+            conn.set_session(readonly=True)
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;")
+            yield cur
+        if not conn.closed:
+            conn.rollback()
+    except Exception as exc:
+        broken = bool(
+            (conn is not None and conn.closed)
+            or isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
+        )
+        if conn is not None and not conn.closed and not broken:
+            try:
+                conn.rollback()
+            except Exception:
+                broken = True
+        raise
+    finally:
+        try:
+            if conn is not None and t_pool is not None:
+                t_pool.putconn(conn, close=broken or bool(conn.closed))
+        finally:
+            _telemetry_pool_sem.release()
 
 def run_schema_migrations(cur, *, apply_destructive_cleanup: bool = False):
     """Execute explicit schema migrations; destructive cleanup requires opt-in."""

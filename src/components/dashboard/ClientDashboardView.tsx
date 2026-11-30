@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   LayoutGrid,
@@ -6,15 +6,15 @@ import {
   Bell,
   Leaf,
   Cpu,
-  RefreshCw,
   Eye,
   ArrowRight,
 } from 'lucide-react';
 import { MetricCard, TelemetryMetricCard } from '../common/MetricCard';
+import { ListSkeletonRows } from '../common/Skeleton';
 import { FleetEnergyChart, DashboardSidePanels } from './FleetEnergyChart';
-import { StatusBadge } from '../common/StatusBadge';
 import { LoadErrorBanner } from '../common/Toast';
 import { MachineDetailView } from '../machines/MachineDetailView';
+import { OperationalStatusBadge } from '../machines/MachineStatusBadges';
 import { RowActionMenu } from '../common/RowActionMenu';
 import { useAuth, useSilentRefresh } from '../../hooks';
 import { dashboardApi, machinesApi, formatMachineLocation } from '../../services/api';
@@ -48,30 +48,37 @@ export const ClientDashboardView: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedMachine, setSelectedMachine] = useState<Machine | null>(null);
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
+  const hasLoadedRef = useRef(false);
 
-  const loadDashboard = async (signal?: AbortSignal) => {
+  const loadDashboard = useCallback(async (signal?: AbortSignal, silent = false): Promise<boolean> => {
     try {
       const { stats, machineList } = await fetchClientDashboardBundle(signal);
-      if (signal?.aborted) return;
+      if (signal?.aborted) return false;
+      hasLoadedRef.current = true;
       setDashboardStats(stats);
       setMachines(machineList);
       setLoadError(null);
+      return true;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted) return;
+      if (err?.name === 'AbortError' || signal?.aborted) return false;
       console.error('Error fetching client dashboard data:', err);
-      setLoadError(err?.message || 'Unable to load dashboard equipment data. Please try again.');
+      if (!silent || !hasLoadedRef.current) {
+        setLoadError(err?.message || 'Unable to load dashboard equipment data. Please try again.');
+      }
+      return false;
     } finally {
       if (!signal?.aborted) {
         setIsLoading(false);
       }
     }
-  };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
     fetchClientDashboardBundle(controller.signal)
       .then(({ stats, machineList }) => {
         if (controller.signal.aborted) return;
+        hasLoadedRef.current = true;
         setDashboardStats(stats);
         setMachines(machineList);
         setLoadError(null);
@@ -87,9 +94,9 @@ export const ClientDashboardView: React.FC = () => {
     return () => controller.abort();
   }, []);
 
-  useSilentRefresh((signal) => loadDashboard(signal), {
+  useSilentRefresh((signal) => loadDashboard(signal, true), {
     intervalMs: 12000,
-    enabled: !selectedMachine,
+    enabled: !isLoading && !selectedMachine,
   });
 
   const handleRetryLoad = () => {
@@ -149,6 +156,7 @@ export const ClientDashboardView: React.FC = () => {
         <MetricCard
           id="client-metric-machines"
           title="Machines"
+          isLoading={isLoading && !dashboardStats}
           value={totalMachines}
           subtitle={`${runningMachines} running · ${idleMachines} idle · ${haltedMachines} halted`}
           icon={LayoutGrid}
@@ -159,6 +167,7 @@ export const ClientDashboardView: React.FC = () => {
           id="client-metric-energy"
           title="Energy consumed"
           telemetryConnected={dashboardStats?.telemetry_connected}
+          isLoading={isLoading && !dashboardStats}
           value={dashboardStats?.energy_consumed_today_kwh}
           unit="kWh"
           connectedSubtitle="Today, my machines"
@@ -168,6 +177,7 @@ export const ClientDashboardView: React.FC = () => {
         <MetricCard
           id="client-metric-alerts"
           title="Open alerts"
+          isLoading={isLoading && !dashboardStats}
           value={openAlerts}
           valueColor="text-primary"
           subtitle={openAlerts > 0 ? 'Active fleet alerts' : 'No active alerts reported'}
@@ -180,6 +190,7 @@ export const ClientDashboardView: React.FC = () => {
           id="client-metric-output"
           title="Output produced"
           telemetryConnected={dashboardStats?.telemetry_connected}
+          isLoading={isLoading && !dashboardStats}
           value={dashboardStats?.compost_produced_today_kg}
           unit="kg"
           connectedSubtitle="Today, my machines"
@@ -193,7 +204,7 @@ export const ClientDashboardView: React.FC = () => {
         {/* Left Column (8 cols): Energy Chart & Assigned Machines */}
         <div className="lg:col-span-8 flex flex-col gap-5">
           {/* 1. Live Energy Usage Chart */}
-          <FleetEnergyChart data={dashboardStats?.energy_history_14d || []} />
+          <FleetEnergyChart data={dashboardStats?.energy_history_14d || []} isLoading={isLoading && !dashboardStats} />
 
           {/* 2. Machines Main Card */}
           <div className="bg-white rounded-xl border border-border-subtle p-3.5 sm:p-5 shadow-xs">
@@ -212,10 +223,7 @@ export const ClientDashboardView: React.FC = () => {
             </div>
 
             {isLoading ? (
-              <div className="py-8 text-center text-foreground-dim text-xs flex items-center justify-center gap-2">
-                <RefreshCw className="w-4 h-4 animate-spin text-primary" />
-                <span>Loading assigned equipment...</span>
-              </div>
+              <ListSkeletonRows rows={3} />
             ) : machines.length === 0 ? (
               <div className="py-10 text-center text-xs">
                 <div className="w-10 h-10 rounded-full bg-slate-100 flex items-center justify-center mx-auto mb-2 text-foreground-dim">
@@ -231,7 +239,6 @@ export const ClientDashboardView: React.FC = () => {
                 {/* Mobile View: Dedicated Equipment Cards (< md) */}
                 <div className="md:hidden divide-y divide-surface-hover mt-1">
                   {machines.map((m) => {
-                    const opStatus = m.operational_status || 'Idle';
                     const batches = (m as any).total_batches ?? '—';
 
                     return (
@@ -254,18 +261,7 @@ export const ClientDashboardView: React.FC = () => {
                           </div>
 
                           <div className="flex items-center gap-2">
-                            <StatusBadge
-                              status={
-                                opStatus === 'Running'
-                                  ? 'running'
-                                  : opStatus === 'Idle'
-                                  ? 'idle'
-                                  : 'danger'
-                              }
-                              label={opStatus}
-                              size="sm"
-                              bordered
-                            />
+                            <OperationalStatusBadge operationalStatus={m.operational_status} />
                             <RowActionMenu
                               isOpen={activeMenuId === `mob-${m.id}`}
                               onToggle={() =>
@@ -318,7 +314,6 @@ export const ClientDashboardView: React.FC = () => {
                     </thead>
                     <tbody className="divide-y divide-surface-hover">
                       {machines.map((m) => {
-                        const opStatus = m.operational_status || 'Idle';
                         const batches = (m as any).total_batches ?? '—';
 
                         return (
@@ -348,18 +343,7 @@ export const ClientDashboardView: React.FC = () => {
                               {formatMachineLocation(m)}
                             </td>
                             <td className="py-2.5 px-3">
-                              <StatusBadge
-                                status={
-                                  opStatus === 'Running'
-                                    ? 'running'
-                                    : opStatus === 'Idle'
-                                    ? 'idle'
-                                    : 'danger'
-                                }
-                                label={opStatus}
-                                size="sm"
-                                bordered
-                              />
+                              <OperationalStatusBadge operationalStatus={m.operational_status} />
                             </td>
                             <td className="py-2.5 px-3 text-center">
                               <div className="flex items-center justify-center">
@@ -400,6 +384,7 @@ export const ClientDashboardView: React.FC = () => {
         {/* Right Column (4 cols): Attention Items & Maintenance Card */}
         <DashboardSidePanels
           totalMachines={totalMachines}
+          isLoading={isLoading && !dashboardStats}
           attentionMachines={attentionMachines}
           upcomingMaintenance={upcomingMaintenance}
           showClientInSubtitle={false}

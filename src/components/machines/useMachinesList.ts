@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { useSilentRefresh } from '../../hooks';
 import { machinesApi, orgsApi } from '../../services/api';
 import { getSavedRowsPerPage } from '../common/pagination';
 import type { Machine, Organization } from '../../types';
@@ -14,10 +15,11 @@ const fetchMachinesPageBundle = async (isOem: boolean, signal?: AbortSignal) => 
 
 export interface UseMachinesListOptions {
   isOem: boolean;
+  pauseRefresh?: boolean;
   onToast: (toast: { message: string; type?: 'success' | 'error' | 'info' }) => void;
 }
 
-export function useMachinesList({ isOem, onToast }: UseMachinesListOptions) {
+export function useMachinesList({ isOem, pauseRefresh = false, onToast }: UseMachinesListOptions) {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlSearchQuery = searchParams.get('search') || searchParams.get('q') || '';
   const targetMachineParam = searchParams.get('select') || searchParams.get('serial');
@@ -43,20 +45,26 @@ export function useMachinesList({ isOem, onToast }: UseMachinesListOptions) {
     targetMachineParam
   );
   const [isDeleting, setIsDeleting] = useState(false);
+  const hasLoadedRef = useRef(false);
 
   const fetchData = useCallback(
-    async (showSpinner = false, signal?: AbortSignal) => {
+    async (showSpinner = false, signal?: AbortSignal, silent = false): Promise<boolean> => {
       if (showSpinner) setIsLoading(true);
       try {
         const { machineList, orgList } = await fetchMachinesPageBundle(isOem, signal);
-        if (signal?.aborted) return;
+        if (signal?.aborted) return false;
+        hasLoadedRef.current = true;
         setMachines(machineList);
         setOrganizations(orgList);
         setLoadError(null);
+        return true;
       } catch (err: any) {
-        if (err?.name === 'AbortError' || signal?.aborted) return;
+        if (err?.name === 'AbortError' || signal?.aborted) return false;
         console.error('Failed to load fleet machines data:', err);
-        setLoadError(err?.message || 'Unable to load fleet machines. Please try again.');
+        if (!silent || !hasLoadedRef.current) {
+          setLoadError(err?.message || 'Unable to load fleet machines. Please try again.');
+        }
+        return false;
       } finally {
         if (!signal?.aborted) setIsLoading(false);
       }
@@ -69,6 +77,7 @@ export function useMachinesList({ isOem, onToast }: UseMachinesListOptions) {
     fetchMachinesPageBundle(isOem, controller.signal)
       .then(({ machineList, orgList }) => {
         if (controller.signal.aborted) return;
+        hasLoadedRef.current = true;
         setMachines(machineList);
         setOrganizations(orgList);
         setLoadError(null);
@@ -83,6 +92,11 @@ export function useMachinesList({ isOem, onToast }: UseMachinesListOptions) {
       });
     return () => controller.abort();
   }, [isOem]);
+
+  useSilentRefresh((signal) => fetchData(false, signal, true), {
+    intervalMs: 10000,
+    enabled: !isLoading && !pauseRefresh && !selectedMachine,
+  });
 
   if (urlSearchQuery !== prevUrlSearch) {
     setPrevUrlSearch(urlSearchQuery);

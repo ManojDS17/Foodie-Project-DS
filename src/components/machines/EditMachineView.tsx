@@ -15,6 +15,11 @@ import {
 } from '../../services/api';
 import { Button } from '../common/ui';
 import { MachineLocationAndSpecsSections } from './AddMachineView';
+import {
+  CANONICAL_MACHINE_MODELS,
+  resolveModelCapacity,
+  sortMachineModels,
+} from '../../utils/machineModels';
 import type { Machine, MachineModel, Organization } from '../../types';
 
 export interface EditMachineViewProps {
@@ -72,27 +77,23 @@ export const EditMachineView: React.FC<EditMachineViewProps> = ({
       .getModels()
       .then((data) => {
         if (controller.signal.aborted) return;
-        const order = ['F25', 'F100', 'F500', 'F1000'];
-        const sorted = [...data].sort((a, b) => {
-          const idxA = order.indexOf(a.model_code);
-          const idxB = order.indexOf(b.model_code);
-          if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-          return a.model_code.localeCompare(b.model_code);
-        });
+        const sorted = sortMachineModels(data.length > 0 ? data : [...CANONICAL_MACHINE_MODELS]);
         setMachineModels(sorted);
 
         setFormData((prev) => {
           const resolvedCode = getModelCode(prev.model || machine.model, sorted);
-          const matched = sorted.find((m) => m.model_code === resolvedCode);
           return {
             ...prev,
             model: resolvedCode || prev.model,
-            capacity: prev.capacity || matched?.capacity || '',
+            capacity: prev.capacity || resolveModelCapacity(resolvedCode || prev.model, sorted),
           };
         });
       })
       .catch((err) => {
-        if (!controller.signal.aborted) console.error('Failed to load machine models:', err);
+        if (!controller.signal.aborted) {
+          console.error('Failed to load machine models:', err);
+          setMachineModels([...CANONICAL_MACHINE_MODELS]);
+        }
       });
     return () => controller.abort();
   }, [machine.model]);
@@ -101,12 +102,11 @@ export const EditMachineView: React.FC<EditMachineViewProps> = ({
   if (machine !== prevMachine) {
     setPrevMachine(machine);
     const resolvedCode = getModelCode(machine.model, machineModels);
-    const matched = machineModels.find((m) => m.model_code === resolvedCode);
     setFormData({
       serial_number: machine.serial_number || machine.machine_code || '',
       model: resolvedCode,
       version: machine.hardware_version || '',
-      capacity: machine.capacity || matched?.capacity || '',
+      capacity: machine.capacity || resolveModelCapacity(resolvedCode, machineModels),
       location: machine.location_label || '',
       location_description: machine.location_description || '',
       plc_software_version: machine.plc_software_version || '',
@@ -128,13 +128,10 @@ export const EditMachineView: React.FC<EditMachineViewProps> = ({
       const checked = (e.target as HTMLInputElement).checked;
       setFormData((prev) => ({ ...prev, [name]: checked }));
     } else if (name === 'model') {
-      const selectedModel = machineModels.find(
-        (m) => m.model_code === value || m.display_name === value
-      );
       setFormData((prev) => ({
         ...prev,
         model: value,
-        capacity: selectedModel?.capacity || prev.capacity,
+        capacity: resolveModelCapacity(value, machineModels),
       }));
     } else {
       setFormData((prev) => ({ ...prev, [name]: value }));

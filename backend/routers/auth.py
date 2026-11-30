@@ -55,9 +55,16 @@ def _get_client_ip(request: Request) -> str:
 
 
 def _is_secure_cookie(request: Request) -> bool:
-    is_prod = os.getenv("ENVIRONMENT", "").lower() in ("production", "prod") or os.getenv("DB_NAME", "").lower() in ("foodie_prod", "prod")
     forwarded_proto = request.headers.get("x-forwarded-proto", "").lower()
-    return is_prod or request.url.scheme == "https" or forwarded_proto == "https"
+    if request.url.scheme == "https" or forwarded_proto == "https":
+        return True
+    env_name = os.getenv("ENVIRONMENT", "").strip().lower()
+    if env_name in ("production", "prod"):
+        return True
+    hostname = (request.url.hostname or "").lower()
+    if env_name in ("development", "dev", "local") and hostname in ("localhost", "127.0.0.1"):
+        return False
+    return os.getenv("DB_NAME", "").strip().lower() in ("foodie_prod", "prod", "production")
 
 
 def _is_rate_limited(rules: list[tuple[str, str, int, int]]) -> bool:

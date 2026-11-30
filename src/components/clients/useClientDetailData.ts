@@ -139,9 +139,7 @@ export function useClientDetailData({
   );
 
   const runningCount = clientMachines.filter(
-    (m) =>
-      (m.operational_status || '').toLowerCase() === 'running' ||
-      (m.connectivity_status || '').toLowerCase() === 'online'
+    (m) => (m.operational_status || '').toLowerCase() === 'running'
   ).length;
   const idleCount = Math.max(0, clientMachines.length - runningCount);
 
@@ -150,7 +148,9 @@ export function useClientDetailData({
   ).length;
   const operatorCount = Math.max(0, clientUsers.length - adminCount);
   const openAlertsCount = clientMachines.filter(
-    (m) => (m.connectivity_status || '').toLowerCase() === 'offline'
+    (m) =>
+      (m.connectivity_status || '').toLowerCase() === 'offline' ||
+      (m.telemetry?.open_faults ?? 0) > 0
   ).length;
   const energyReadings = clientMachines
     .map((m) => m.telemetry?.energy_used_today ?? m.telemetry?.energy_consumed_kwh)

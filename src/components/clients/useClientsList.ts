@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   downloadCsv,
@@ -51,19 +51,26 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
     selectedClientIdFromUrl
   );
 
-  const fetchData = useCallback(async (showSpinner = false, signal?: AbortSignal) => {
+  const hasLoadedRef = useRef(false);
+
+  const fetchData = useCallback(async (showSpinner = false, signal?: AbortSignal, silent = false): Promise<boolean> => {
     if (showSpinner) setIsLoading(true);
     try {
       const { orgList, machineList, userList } = await fetchClientsPageBundle(signal);
-      if (signal?.aborted) return;
+      if (signal?.aborted) return false;
+      hasLoadedRef.current = true;
       setOrganizations(orgList);
       setMachines(machineList);
       setUsers(userList);
       setLoadError(null);
+      return true;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted) return;
+      if (err?.name === 'AbortError' || signal?.aborted) return false;
       console.error('Failed to load clients data:', err);
-      setLoadError(err?.message || 'Unable to load client organizations. Please try again.');
+      if (!silent || !hasLoadedRef.current) {
+        setLoadError(err?.message || 'Unable to load client organizations. Please try again.');
+      }
+      return false;
     } finally {
       if (!signal?.aborted) setIsLoading(false);
     }
@@ -74,6 +81,7 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
     fetchClientsPageBundle(controller.signal)
       .then(({ orgList, machineList, userList }) => {
         if (controller.signal.aborted) return;
+        hasLoadedRef.current = true;
         setOrganizations(orgList);
         setMachines(machineList);
         setUsers(userList);
@@ -90,9 +98,9 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
     return () => controller.abort();
   }, []);
 
-  useSilentRefresh((signal) => fetchData(false, signal), {
+  useSilentRefresh((signal) => fetchData(false, signal, true), {
     intervalMs: 10000,
-    enabled: !pauseRefresh,
+    enabled: !isLoading && !pauseRefresh && !selectedClient,
   });
 
   if (selectedClientIdFromUrl !== prevSelectedClientId) {

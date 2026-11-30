@@ -1,4 +1,5 @@
 from typing import Any, Optional, Tuple
+from .telemetry_service import _table_exists
 
 
 _OPERATOR_MACHINE_SCOPE_JOIN = """
@@ -14,24 +15,6 @@ _OPERATOR_MACHINE_SCOPE_JOIN = """
 """
 
 
-def fetch_client_metrics(cur, *, is_client: bool) -> Tuple[int, int]:
-    """Return total client count and current-month onboarded count."""
-    if is_client:
-        return 1, 0
-
-    cur.execute("SELECT COUNT(*) FROM organizations WHERE is_deleted IS NOT TRUE;")
-    total_clients = cur.fetchone()[0]
-
-    cur.execute("""
-        SELECT COUNT(*) FROM organizations
-        WHERE is_deleted IS NOT TRUE
-          AND EXTRACT(MONTH FROM COALESCE(onboarding_date, created_at::DATE)) = EXTRACT(MONTH FROM CURRENT_DATE)
-          AND EXTRACT(YEAR FROM COALESCE(onboarding_date, created_at::DATE)) = EXTRACT(YEAR FROM CURRENT_DATE);
-    """)
-    clients_this_month = cur.fetchone()[0]
-    return total_clients, clients_this_month
-
-
 def fetch_fleet_machine_counts(
     cur,
     *,
@@ -45,47 +28,42 @@ def fetch_fleet_machine_counts(
         if user_role == "OPERATOR":
             cur.execute(
                 f"""
-                SELECT COUNT(*) FROM machines m
+                SELECT
+                    COUNT(*),
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(m.connectivity_status, 'offline')) = 'online')
+                FROM machines m
                 {_OPERATOR_MACHINE_SCOPE_JOIN}
                 WHERE m.is_deleted IS NOT TRUE
                   AND m.organization_id = %s;
                 """,
                 (user_id, client_org_id),
             )
-            total_machines = cur.fetchone()[0]
-
-            cur.execute(
-                f"""
-                SELECT COUNT(*) FROM machines m
-                {_OPERATOR_MACHINE_SCOPE_JOIN}
-                WHERE m.is_deleted IS NOT TRUE
-                  AND m.organization_id = %s
-                  AND LOWER(COALESCE(m.connectivity_status, 'offline')) = 'online';
-                """,
-                (user_id, client_org_id),
-            )
-            online_machines = cur.fetchone()[0]
         else:
             cur.execute(
-                "SELECT COUNT(*) FROM machines WHERE is_deleted IS NOT TRUE AND organization_id = %s;",
+                """
+                SELECT
+                    COUNT(*),
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(connectivity_status, 'offline')) = 'online')
+                FROM machines
+                WHERE is_deleted IS NOT TRUE
+                  AND organization_id = %s;
+                """,
                 (client_org_id,),
             )
-            total_machines = cur.fetchone()[0]
-
-            cur.execute(
-                "SELECT COUNT(*) FROM machines WHERE is_deleted IS NOT TRUE AND organization_id = %s AND LOWER(COALESCE(connectivity_status, 'offline')) = 'online';",
-                (client_org_id,),
-            )
-            online_machines = cur.fetchone()[0]
     else:
-        cur.execute("SELECT COUNT(*) FROM machines WHERE is_deleted IS NOT TRUE;")
-        total_machines = cur.fetchone()[0]
-
         cur.execute(
-            "SELECT COUNT(*) FROM machines WHERE is_deleted IS NOT TRUE AND LOWER(COALESCE(connectivity_status, 'offline')) = 'online';"
+            """
+            SELECT
+                COUNT(*),
+                COUNT(*) FILTER (WHERE LOWER(COALESCE(connectivity_status, 'offline')) = 'online')
+            FROM machines
+            WHERE is_deleted IS NOT TRUE;
+            """
         )
-        online_machines = cur.fetchone()[0]
 
+    row = cur.fetchone() or (0, 0)
+    total_machines = int(row[0] or 0)
+    online_machines = int(row[1] or 0)
     offline_machines = max(total_machines - online_machines, 0)
     return total_machines, online_machines, offline_machines
 
@@ -97,9 +75,7 @@ def fetch_open_alerts_summary(
     client_org_id: Optional[str],
 ) -> Tuple[int, int]:
     """Return active alert count and distinct affected clients count when alerts table exists."""
-    cur.execute("SELECT to_regclass('public.alerts');")
-    has_alerts = cur.fetchone()[0] is not None
-    if not has_alerts:
+    if not _table_exists(cur, "public.alerts"):
         return 0, 0
 
     if is_client:
@@ -111,14 +87,18 @@ def fetch_open_alerts_summary(
             """,
             (client_org_id,),
         )
-        open_alerts = cur.fetchone()[0]
+        open_alerts = int((cur.fetchone() or (0,))[0] or 0)
         return open_alerts, (1 if open_alerts > 0 else 0)
 
-    cur.execute("SELECT COUNT(*) FROM alerts WHERE status = 'Active' AND is_deleted IS NOT TRUE;")
-    open_alerts = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(DISTINCT organization_id) FROM alerts WHERE status = 'Active' AND is_deleted IS NOT TRUE;")
-    alert_clients = cur.fetchone()[0]
-    return open_alerts, alert_clients
+    cur.execute(
+        """
+        SELECT COUNT(*), COUNT(DISTINCT organization_id)
+        FROM alerts
+        WHERE status = 'Active' AND is_deleted IS NOT TRUE;
+        """
+    )
+    row = cur.fetchone() or (0, 0)
+    return int(row[0] or 0), int(row[1] or 0)
 
 
 def fetch_attention_machines(
@@ -213,9 +193,7 @@ def fetch_upcoming_maintenance(
     client_org_id: Optional[str],
 ) -> list[dict[str, Any]]:
     """Return scheduled upcoming maintenance tasks within the caller's scope."""
-    cur.execute("SELECT to_regclass('public.maintenance_schedules');")
-    has_maint = cur.fetchone()[0] is not None
-    if not has_maint:
+    if not _table_exists(cur, "public.maintenance_schedules"):
         return []
 
     if is_client:
@@ -294,37 +272,56 @@ def fetch_upcoming_maintenance(
     ]
 
 
-def fetch_recent_clients(cur, *, is_client: bool) -> list[dict[str, Any]]:
-    """Return recently onboarded organizations for OEM managers."""
+def fetch_client_overview(cur, *, is_client: bool) -> Tuple[int, int, list[dict[str, Any]]]:
+    """Return total clients, current-month onboarded count, and top 5 recent clients in one round-trip."""
     if is_client:
-        return []
+        return 1, 0, []
 
     cur.execute(
         """
+        WITH metrics AS (
+            SELECT
+                COUNT(*) AS total_clients,
+                COUNT(*) FILTER (
+                    WHERE EXTRACT(MONTH FROM COALESCE(onboarding_date, created_at::DATE)) = EXTRACT(MONTH FROM CURRENT_DATE)
+                      AND EXTRACT(YEAR FROM COALESCE(onboarding_date, created_at::DATE)) = EXTRACT(YEAR FROM CURRENT_DATE)
+                ) AS clients_this_month
+            FROM organizations
+            WHERE is_deleted IS NOT TRUE
+        ),
+        recent AS (
+            SELECT
+                o.id::text AS id,
+                o.client_code,
+                o.company_name,
+                TO_CHAR(COALESCE(o.onboarding_date, o.created_at::DATE), 'FMDD Mon YYYY') AS onboard_date,
+                COUNT(m.id) AS machines_count,
+                COALESCE(o.status, 'Active') AS status
+            FROM organizations o
+            LEFT JOIN machines m ON o.id = m.organization_id AND m.is_deleted IS NOT TRUE
+            WHERE o.is_deleted IS NOT TRUE
+            GROUP BY o.id, o.client_code, o.company_name, o.onboarding_date, o.created_at, o.status
+            ORDER BY COALESCE(o.onboarding_date, o.created_at::DATE) DESC, o.client_code DESC
+            LIMIT 5
+        )
         SELECT
-            o.id::text,
-            o.client_code,
-            o.company_name,
-            TO_CHAR(COALESCE(o.onboarding_date, o.created_at::DATE), 'FMDD Mon YYYY') AS onboard_date,
-            COUNT(m.id) AS machines_count,
-            COALESCE(o.status, 'Active') AS status
-        FROM organizations o
-        LEFT JOIN machines m ON o.id = m.organization_id AND m.is_deleted IS NOT TRUE
-        WHERE o.is_deleted IS NOT TRUE
-        GROUP BY o.id, o.client_code, o.company_name, o.onboarding_date, o.created_at, o.status
-        ORDER BY COALESCE(o.onboarding_date, o.created_at::DATE) DESC, o.client_code DESC
-        LIMIT 5;
+            (SELECT total_clients FROM metrics),
+            (SELECT clients_this_month FROM metrics),
+            COALESCE((SELECT json_agg(row_to_json(recent)) FROM recent), '[]'::json);
         """
     )
-    return [
+    row = cur.fetchone() or (0, 0, [])
+    recent_raw = row[2] or []
+    recent_rows = [
         {
-            "id": r[0],
-            "client_code": r[1],
-            "company_name": r[2],
-            "onboard_date": r[3],
-            "machines_count": r[4],
-            "status": r[5],
+            "id": r["id"],
+            "client_code": r["client_code"],
+            "company_name": r["company_name"],
+            "onboard_date": r["onboard_date"],
+            "machines_count": int(r["machines_count"] or 0),
+            "status": r["status"],
         }
-        for r in cur.fetchall()
+        for r in recent_raw
     ]
+    return int(row[0] or 0), int(row[1] or 0), recent_rows
 

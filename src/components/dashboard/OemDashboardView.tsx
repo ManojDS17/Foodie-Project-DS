@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Users,
@@ -11,6 +11,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import { MetricCard, TelemetryMetricCard } from '../common/MetricCard';
+import { TableSkeletonRows } from '../common/Skeleton';
 import { FleetEnergyChart, DashboardSidePanels } from './FleetEnergyChart';
 import { StatusBadge } from '../common/StatusBadge';
 import { AddClientView } from '../clients/AddClientView';
@@ -18,17 +19,8 @@ import { AddMachineView } from '../machines/AddMachineView';
 import { AddOperatorView } from '../operators/AddOperatorView';
 import { Toast, LoadErrorBanner } from '../common/Toast';
 import { useAuth, useSilentRefresh } from '../../hooks';
-import { dashboardApi, orgsApi, machinesApi } from '../../services/api';
-import type { Organization, Machine, DashboardStats } from '../../types';
-
-const fetchOemDashboardBundle = async (signal?: AbortSignal) => {
-  const [stats, orgList, machineList] = await Promise.all([
-    dashboardApi.getStats(signal),
-    orgsApi.getAll(undefined, signal),
-    machinesApi.getAll(undefined, signal),
-  ]);
-  return { stats, orgList, machineList };
-};
+import { dashboardApi } from '../../services/api';
+import type { DashboardStats } from '../../types';
 
 export const OemDashboardView: React.FC = () => {
   const navigate = useNavigate();
@@ -42,38 +34,40 @@ export const OemDashboardView: React.FC = () => {
 
   // Live PostgreSQL & Telemetry Data State
   const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(null);
-  const [organizations, setOrganizations] = useState<Organization[]>([]);
-  const [machines, setMachines] = useState<Machine[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const hasLoadedRef = useRef(false);
 
-  const loadDashboard = async (signal?: AbortSignal) => {
+  const loadDashboard = useCallback(async (signal?: AbortSignal, silent = false): Promise<boolean> => {
     try {
-      const { stats, orgList, machineList } = await fetchOemDashboardBundle(signal);
-      if (signal?.aborted) return;
+      const stats = await dashboardApi.getStats(signal);
+      if (signal?.aborted) return false;
+      hasLoadedRef.current = true;
       setDashboardStats(stats);
-      setOrganizations(orgList);
-      setMachines(machineList);
       setLoadError(null);
+      return true;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted) return;
+      if (err?.name === 'AbortError' || signal?.aborted) return false;
       console.error('Error fetching OEM dashboard data:', err);
-      setLoadError(err?.message || 'Unable to load dashboard telemetry. Please try again.');
+      if (!silent || !hasLoadedRef.current) {
+        setLoadError(err?.message || 'Unable to load dashboard telemetry. Please try again.');
+      }
+      return false;
     } finally {
       if (!signal?.aborted) {
         setIsLoading(false);
       }
     }
-  };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
-    fetchOemDashboardBundle(controller.signal)
-      .then(({ stats, orgList, machineList }) => {
+    dashboardApi
+      .getStats(controller.signal)
+      .then((stats) => {
         if (controller.signal.aborted) return;
+        hasLoadedRef.current = true;
         setDashboardStats(stats);
-        setOrganizations(orgList);
-        setMachines(machineList);
         setLoadError(null);
       })
       .catch((err: any) => {
@@ -97,9 +91,9 @@ export const OemDashboardView: React.FC = () => {
     return () => window.removeEventListener('foodie:reset-home-view', handleResetHome);
   }, []);
 
-  useSilentRefresh((signal) => loadDashboard(signal), {
+  useSilentRefresh((signal) => loadDashboard(signal, true), {
     intervalMs: 12000,
-    enabled: !isAddClientOpen && !isAddMachineOpen && !isAddOperatorOpen,
+    enabled: !isLoading && !isAddClientOpen && !isAddMachineOpen && !isAddOperatorOpen,
   });
 
   const handleRetryLoad = () => {
@@ -118,7 +112,6 @@ export const OemDashboardView: React.FC = () => {
     return (
       <div className="select-none">
         <AddClientView
-          existingClients={organizations}
           onBack={() => setIsAddClientOpen(false)}
           onSuccess={(newOrg) => {
             loadDashboard();
@@ -169,7 +162,6 @@ export const OemDashboardView: React.FC = () => {
     return (
       <div className="select-none">
         <AddOperatorView
-          existingClients={organizations}
           onBack={() => setIsAddOperatorOpen(false)}
           onSuccess={(newOperator) => {
             loadDashboard();
@@ -239,7 +231,8 @@ export const OemDashboardView: React.FC = () => {
         <MetricCard
           id="metric-clients"
           title="Clients"
-          value={dashboardStats ? dashboardStats.total_clients : organizations.length}
+          isLoading={isLoading && !dashboardStats}
+          value={dashboardStats?.total_clients ?? 0}
           subtitle={
             dashboardStats
               ? `${dashboardStats.clients_onboarded_this_month} onboarded this month`
@@ -252,7 +245,8 @@ export const OemDashboardView: React.FC = () => {
         <MetricCard
           id="metric-machines"
           title="Machines"
-          value={dashboardStats ? dashboardStats.total_machines : machines.length}
+          isLoading={isLoading && !dashboardStats}
+          value={dashboardStats?.total_machines ?? 0}
           subtitle={
             dashboardStats
               ? `${dashboardStats.online_machines} online · ${dashboardStats.offline_machines} offline`
@@ -266,6 +260,7 @@ export const OemDashboardView: React.FC = () => {
           id="metric-energy"
           title="Energy consumed"
           telemetryConnected={dashboardStats?.telemetry_connected}
+          isLoading={isLoading && !dashboardStats}
           value={dashboardStats?.energy_consumed_today_kwh}
           unit="kWh"
           connectedSubtitle="Today, all machines"
@@ -275,7 +270,8 @@ export const OemDashboardView: React.FC = () => {
         <MetricCard
           id="metric-alerts"
           title="Open alerts"
-          value={dashboardStats ? dashboardStats.open_alerts_count : 0}
+          isLoading={isLoading && !dashboardStats}
+          value={dashboardStats?.open_alerts_count ?? 0}
           valueColor="text-primary"
           subtitle={
             dashboardStats && dashboardStats.open_alerts_count > 0
@@ -290,6 +286,7 @@ export const OemDashboardView: React.FC = () => {
           id="metric-waste"
           title="Waste intake"
           telemetryConnected={dashboardStats?.telemetry_connected}
+          isLoading={isLoading && !dashboardStats}
           value={dashboardStats?.waste_intake_today_kg}
           unit="kg"
           connectedSubtitle="Today, all machines"
@@ -303,7 +300,7 @@ export const OemDashboardView: React.FC = () => {
         {/* Left Column (67% Width): Energy usage + Recently onboarded clients */}
         <div className="lg:col-span-8 flex flex-col gap-5">
           {/* 1. Live 14-Day Fleet Energy Usage Smooth Area Curve Chart */}
-          <FleetEnergyChart data={dashboardStats?.energy_history_14d || []} />
+          <FleetEnergyChart data={dashboardStats?.energy_history_14d || []} isLoading={isLoading && !dashboardStats} />
 
           {/* 2. Recently Onboarded Clients Table (Live from PostgreSQL) */}
           <div className="bg-white rounded-xl border border-border-subtle p-5 shadow-xs">
@@ -322,11 +319,9 @@ export const OemDashboardView: React.FC = () => {
             </div>
 
             <div className="overflow-x-auto mt-2">
-              {recentClients.length === 0 ? (
+              {!isLoading && recentClients.length === 0 ? (
                 <div className="py-8 text-center text-foreground-dim text-xs">
-                  {isLoading
-                    ? 'Loading live clients...'
-                    : 'No clients onboarded yet. Click "Add client" above to onboard your first client.'}
+                  No clients onboarded yet. Click &quot;Add client&quot; above to onboard your first client.
                 </div>
               ) : (
                 <table className="w-full text-left border-collapse text-xs min-w-[520px]">
@@ -340,36 +335,40 @@ export const OemDashboardView: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-surface-hover">
-                    {recentClients.map((client) => (
-                      <tr
-                        key={client.id}
-                        onClick={() => navigate(`/clients?select=${client.id}`)}
-                        className="hover:bg-surface-muted transition-colors cursor-pointer"
-                      >
-                        <td className="py-2.5 px-3">
-                          <span className="font-bold text-primary underline hover:text-primary-hover">
-                            {client.client_code}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 font-medium text-foreground">
-                          {client.company_name}
-                        </td>
-                        <td className="py-2.5 px-3 text-foreground-muted">
-                          {client.onboard_date}
-                        </td>
-                        <td className="py-2.5 px-3 text-foreground font-medium">
-                          {client.machines_count}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <StatusBadge
-                            status={client.status?.toLowerCase() === 'inactive' ? 'inactive' : 'active'}
-                            label={client.status}
-                            size="sm"
-                            bordered
-                          />
-                        </td>
-                      </tr>
-                    ))}
+                    {isLoading && recentClients.length === 0 ? (
+                      <TableSkeletonRows rows={3} columns={5} cellClassName="py-2.5 px-3" />
+                    ) : (
+                      recentClients.map((client) => (
+                        <tr
+                          key={client.id}
+                          onClick={() => navigate(`/clients?select=${client.id}`)}
+                          className="hover:bg-surface-muted transition-colors cursor-pointer"
+                        >
+                          <td className="py-2.5 px-3">
+                            <span className="font-bold text-primary underline hover:text-primary-hover">
+                              {client.client_code}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 font-medium text-foreground">
+                            {client.company_name}
+                          </td>
+                          <td className="py-2.5 px-3 text-foreground-muted">
+                            {client.onboard_date}
+                          </td>
+                          <td className="py-2.5 px-3 text-foreground font-medium">
+                            {client.machines_count}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <StatusBadge
+                              status={client.status?.toLowerCase() === 'inactive' ? 'inactive' : 'active'}
+                              label={client.status}
+                              size="sm"
+                              bordered
+                            />
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               )}
@@ -379,7 +378,8 @@ export const OemDashboardView: React.FC = () => {
 
         {/* Right Column (33% Width): Machines needing attention + Upcoming maintenance */}
         <DashboardSidePanels
-          totalMachines={machines.length}
+          totalMachines={dashboardStats?.total_machines ?? 0}
+          isLoading={isLoading && !dashboardStats}
           attentionMachines={attentionMachines}
           upcomingMaintenance={upcomingMaintenance}
           showClientInSubtitle={true}

@@ -3,11 +3,13 @@ import { Building2 } from 'lucide-react';
 import { formatDate, formatLocation } from '../../services/api';
 import type { Machine, Organization } from '../../types';
 import { PaginationBar } from '../common/RowActionMenu';
+import { TableSkeletonRows } from '../common/Skeleton';
 import { ClientRowActions } from './ClientRowActions';
 
 export interface ClientTableProps {
   clients: Organization[];
   machines: Machine[];
+  isLoading?: boolean;
   selectedIds: string[];
   isAllPageSelected: boolean;
   activeMenuId: string | null;
@@ -32,6 +34,7 @@ export interface ClientTableProps {
 export const ClientTable: React.FC<ClientTableProps> = ({
   clients,
   machines,
+  isLoading = false,
   selectedIds,
   isAllPageSelected,
   activeMenuId,
@@ -53,7 +56,12 @@ export const ClientTable: React.FC<ClientTableProps> = ({
   onRowsPerPageChange,
 }) => (
   <>
-    <div className="overflow-x-auto mt-4 -mx-5 px-5 sm:mx-0 sm:px-0">
+    <div className="overflow-x-auto mt-4 -mx-5 px-5 sm:mx-0 sm:px-0" aria-busy={isLoading}>
+      {isLoading && clients.length === 0 && (
+        <span className="sr-only" role="status" aria-live="polite">
+          Loading clients from database...
+        </span>
+      )}
       <table className="w-full text-left border-collapse text-xs min-w-[750px]">
         <thead>
           <tr className="border-b border-border-default text-[11px] font-semibold text-foreground-muted">
@@ -77,7 +85,9 @@ export const ClientTable: React.FC<ClientTableProps> = ({
           </tr>
         </thead>
         <tbody className="divide-y divide-surface-hover">
-          {clients.length === 0 ? (
+          {isLoading && clients.length === 0 ? (
+            <TableSkeletonRows rows={4} columns={10} />
+          ) : clients.length === 0 ? (
             <tr>
               <td colSpan={10} className="py-12 text-center text-foreground-muted">
                 <Building2 className="w-8 h-8 text-foreground-subtle mx-auto mb-2" />

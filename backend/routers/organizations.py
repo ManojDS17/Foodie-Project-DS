@@ -83,9 +83,10 @@ def get_organizations(
     where_sql = " AND ".join(where_clauses)
 
     with get_db_cursor() as cur:
-        cur.execute(f"SELECT COUNT(*) FROM organizations o WHERE {where_sql};", tuple(params))
-        total_count = cur.fetchone()[0]
-        response.headers["X-Total-Count"] = str(total_count)
+        total_count: Optional[int] = None
+        if limit is not None or skip > 0:
+            cur.execute(f"SELECT COUNT(*) FROM organizations o WHERE {where_sql};", tuple(params))
+            total_count = cur.fetchone()[0]
 
         query = f"""
             SELECT o.*,
@@ -106,6 +107,7 @@ def get_organizations(
         cur.execute(query, tuple(query_params))
 
         rows = cur.fetchall()
+        response.headers["X-Total-Count"] = str(total_count if total_count is not None else len(rows))
         cols = [desc[0] for desc in cur.description]
         results = []
         for r in rows:

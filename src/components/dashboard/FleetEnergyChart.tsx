@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ArrowRight, ChevronDown } from 'lucide-react';
+import { ListSkeletonRows, Skeleton } from '../common/Skeleton';
 import { StatusBadge, type BadgeStatus } from '../common/StatusBadge';
 import type {
   AttentionMachine,
@@ -9,8 +10,9 @@ import type {
 
 export type DailyEnergyPoint = EnergyHistoryPoint;
 
-export const FleetEnergyChart: React.FC<{ data?: EnergyHistoryPoint[] }> = ({
+export const FleetEnergyChart: React.FC<{ data?: EnergyHistoryPoint[]; isLoading?: boolean }> = ({
   data = [],
+  isLoading = false,
 }) => {
   const [timeRange, setTimeRange] = useState<'Last 14 days' | 'Last 7 days'>('Last 14 days');
   const [isRangeMenuOpen, setIsRangeMenuOpen] = useState(false);
@@ -22,11 +24,43 @@ export const FleetEnergyChart: React.FC<{ data?: EnergyHistoryPoint[] }> = ({
   const defaultIdx = visibleData.length > 0 ? Math.min(visibleData.length - 1, 10) : 0;
   const [hoveredIndex, setHoveredIndex] = useState<number>(defaultIdx);
 
+  if ((!visibleData || visibleData.length === 0) && isLoading) {
+    return (
+      <div className="bg-white rounded-xl border border-border-subtle p-3.5 sm:p-5 shadow-xs h-[260px] flex flex-col justify-between">
+        <span className="sr-only" role="status" aria-live="polite">
+          Loading energy usage chart
+        </span>
+        <div className="flex flex-col justify-between h-full" aria-busy="true">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs sm:text-sm font-extrabold text-foreground tracking-tight">
+                Energy usage
+              </h2>
+              <p className="text-[11px] sm:text-xs text-foreground-dim mt-0.5">
+                kWh per day, all machines
+              </p>
+            </div>
+            <Skeleton className="h-7 w-28 rounded-lg" />
+          </div>
+          <div className="flex items-end gap-2 sm:gap-3 h-[165px] pt-4 px-2">
+            {[42, 65, 52, 78, 60, 88, 72, 92, 68, 84, 58, 74].map((pct, idx) => (
+              <div key={`chart-skel-${idx}`} className="flex-1 h-full flex items-end">
+                <Skeleton className="w-full rounded-t-md" style={{ height: `${pct}%` }} />
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!visibleData || visibleData.length === 0) {
     return (
       <div className="bg-white rounded-xl border border-border-subtle p-5 shadow-xs flex flex-col justify-center items-center h-[260px] text-center gap-1">
         <p className="text-xs sm:text-sm font-bold text-foreground">Energy usage</p>
-        <p className="text-xs text-foreground-dim">Telemetry not connected — energy usage data unavailable.</p>
+        <p className="text-xs text-foreground-dim">
+          Telemetry not connected — energy usage data unavailable.
+        </p>
       </div>
     );
   }
@@ -289,6 +323,7 @@ export const FleetEnergyChart: React.FC<{ data?: EnergyHistoryPoint[] }> = ({
 
 export interface DashboardSidePanelsProps {
   totalMachines: number;
+  isLoading?: boolean;
   attentionMachines: AttentionMachine[];
   upcomingMaintenance: UpcomingMaintenanceItem[];
   showClientInSubtitle?: boolean;
@@ -307,6 +342,7 @@ const mapVariantToBadge = (variant?: string): BadgeStatus => {
 
 export const DashboardSidePanels: React.FC<DashboardSidePanelsProps> = ({
   totalMachines,
+  isLoading = false,
   attentionMachines,
   upcomingMaintenance,
   showClientInSubtitle = true,
@@ -319,7 +355,10 @@ export const DashboardSidePanels: React.FC<DashboardSidePanelsProps> = ({
   return (
     <div className="lg:col-span-4 flex flex-col gap-5">
       {/* 1. Machines Needing Attention */}
-      <div className="bg-white rounded-xl border border-border-subtle p-3.5 sm:p-5 shadow-xs">
+      <div
+        className="bg-white rounded-xl border border-border-subtle p-3.5 sm:p-5 shadow-xs"
+        aria-busy={isLoading && totalMachines === 0}
+      >
         <div className="flex items-center justify-between pb-3 border-b border-surface-hover">
           <h2 className="text-sm font-bold text-foreground">
             Machines needing attention
@@ -334,7 +373,14 @@ export const DashboardSidePanels: React.FC<DashboardSidePanelsProps> = ({
           </button>
         </div>
 
-        {totalMachines === 0 ? (
+        {isLoading && totalMachines === 0 ? (
+          <>
+            <span className="sr-only" role="status" aria-live="polite">
+              Loading machines needing attention...
+            </span>
+            <ListSkeletonRows rows={3} />
+          </>
+        ) : totalMachines === 0 ? (
           <div className="py-6 text-center text-xs text-foreground-muted bg-surface-muted rounded-xl border border-border-default my-2">
             {emptyMachinesMessage}
           </div>
@@ -372,14 +418,24 @@ export const DashboardSidePanels: React.FC<DashboardSidePanelsProps> = ({
       </div>
 
       {/* 2. Upcoming Maintenance */}
-      <div className="bg-white rounded-xl border border-border-subtle p-3.5 sm:p-5 shadow-xs">
+      <div
+        className="bg-white rounded-xl border border-border-subtle p-3.5 sm:p-5 shadow-xs"
+        aria-busy={isLoading && upcomingMaintenance.length === 0}
+      >
         <div className="pb-3 border-b border-surface-hover">
           <h2 className="text-sm font-bold text-foreground">
             Upcoming maintenance
           </h2>
         </div>
 
-        {upcomingMaintenance.length === 0 ? (
+        {isLoading && upcomingMaintenance.length === 0 ? (
+          <>
+            <span className="sr-only" role="status" aria-live="polite">
+              Loading upcoming maintenance...
+            </span>
+            <ListSkeletonRows rows={2} />
+          </>
+        ) : upcomingMaintenance.length === 0 ? (
           <div className="py-6 text-center text-xs text-foreground-dim bg-gray-50/50 rounded-xl border border-gray-100 my-2">
             No maintenance scheduled for the next 30 days.
           </div>

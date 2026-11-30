@@ -1,5 +1,6 @@
 import React from 'react';
 import type { LucideIcon } from 'lucide-react';
+import { Skeleton } from './Skeleton';
 
 export interface MetricCardProps {
   id?: string;
@@ -10,6 +11,7 @@ export interface MetricCardProps {
   icon?: LucideIcon;
   iconVariant?: 'default' | 'danger' | 'success' | 'warning';
   valueColor?: string;
+  isLoading?: boolean;
   onClick?: () => void;
   className?: string;
 }
@@ -23,6 +25,7 @@ export const MetricCard: React.FC<MetricCardProps> = ({
   icon: Icon,
   iconVariant = 'default',
   valueColor,
+  isLoading = false,
   onClick,
   className,
 }) => {
@@ -58,24 +61,35 @@ export const MetricCard: React.FC<MetricCardProps> = ({
       </div>
 
       {/* Metric Value & Unit */}
-      <div className="flex items-baseline mt-1.5 flex-wrap min-w-0">
-        <span
-          className={`text-xl sm:text-2xl font-black tracking-tight truncate ${
-            valueColor || 'text-foreground'
-          }`}
-        >
-          {value}
-        </span>
-        {unit && (
-          <span className="text-xs sm:text-sm font-bold text-foreground ml-1 sm:ml-1.5 shrink-0">{unit}</span>
-        )}
-      </div>
+      {isLoading ? (
+        <div className="mt-2" aria-busy="true">
+          <span className="sr-only" role="status" aria-live="polite">
+            Loading {title}
+          </span>
+          <Skeleton className="h-7 w-16" />
+          <Skeleton className="h-3 w-28 mt-2" />
+        </div>
+      ) : (
+        <>
+          <div className="flex items-baseline mt-1.5 flex-wrap min-w-0">
+            <span
+              className={`text-xl sm:text-2xl font-black tracking-tight truncate ${
+                valueColor || 'text-foreground'
+              }`}
+            >
+              {value}
+            </span>
+            {unit && (
+              <span className="text-xs sm:text-sm font-bold text-foreground ml-1 sm:ml-1.5 shrink-0">{unit}</span>
+            )}
+          </div>
 
-      {/* Subtitle directly below */}
-      {subtitle && (
-        <p className="text-[11px] text-foreground-dim mt-1.5 truncate">
-          {subtitle}
-        </p>
+          {subtitle && (
+            <p className="text-[11px] text-foreground-dim mt-1.5 truncate">
+              {subtitle}
+            </p>
+          )}
+        </>
       )}
     </div>
   );
@@ -85,6 +99,7 @@ export interface TelemetryMetricCardProps {
   id?: string;
   title: string;
   telemetryConnected?: boolean;
+  isLoading?: boolean;
   value: number | null | undefined;
   unit: string;
   connectedSubtitle: string;
@@ -96,6 +111,7 @@ export const TelemetryMetricCard: React.FC<TelemetryMetricCardProps> = ({
   id,
   title,
   telemetryConnected,
+  isLoading = false,
   value,
   unit,
   connectedSubtitle,
@@ -108,6 +124,7 @@ export const TelemetryMetricCard: React.FC<TelemetryMetricCardProps> = ({
     <MetricCard
       id={id}
       title={title}
+      isLoading={isLoading}
       value={hasReading ? value.toLocaleString() : 'Not connected'}
       unit={hasReading ? unit : undefined}
       subtitle={hasReading ? connectedSubtitle : 'Hardware telemetry unavailable'}

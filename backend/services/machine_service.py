@@ -13,6 +13,7 @@ from .lease_service import (
     provision_initial_lease,
     update_active_machine_lease,
 )
+from .telemetry_service import _column_exists, enrich_machine_records
 
 SQL_SELECT_MACHINE_JOINED = """
     SELECT
@@ -72,12 +73,52 @@ SQL_SELECT_OPERATOR_MACHINE_JOINED = f"""
     {SQL_OPERATOR_MACHINE_FROM_JOIN}
 """
 
-_MODEL_ALIAS_MAP = {
-    "F25": "Foodie F25",
-    "F100": "Foodie F100",
-    "F500": "Foodie F500",
-    "F1000": "Foodie F1000",
+_CANONICAL_MODEL_SPECS: dict[str, tuple[str, str]] = {
+    "F25": ("Foodie F25", "25 kg/day"),
+    "F100": ("Foodie F100", "100 kg/day"),
+    "F500": ("Foodie F500", "500 kg/day"),
+    "F1000": ("Foodie F1000", "1000 kg/day"),
 }
+_MODEL_ALIAS_MAP = {code: spec[0] for code, spec in _CANONICAL_MODEL_SPECS.items()}
+
+
+def _resolve_model_and_capacity(
+    cur, raw_model: Optional[str], raw_capacity: Optional[str]
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Resolve (model_id, display_name, capacity) from machine_models or canonical specs."""
+    cleaned_model = raw_model.strip() if raw_model else ""
+    cleaned_capacity = raw_capacity.strip() if (raw_capacity and raw_capacity.strip()) else None
+    if not cleaned_model:
+        return None, None, cleaned_capacity
+
+    upper_model = cleaned_model.upper()
+    canonical_code = next(
+        (
+            code
+            for code, (display, _) in _CANONICAL_MODEL_SPECS.items()
+            if code == upper_model or display.upper() == upper_model
+        ),
+        None,
+    )
+    canonical_spec = _CANONICAL_MODEL_SPECS.get(canonical_code) if canonical_code else None
+    model_name = canonical_spec[0] if canonical_spec else cleaned_model
+
+    cur.execute(
+        "SELECT id, display_name, capacity FROM machine_models WHERE UPPER(model_code) = %s OR UPPER(display_name) = %s;",
+        (upper_model, model_name.upper()),
+    )
+    model_row = cur.fetchone()
+    if model_row:
+        resolved_id = model_row[0]
+        if model_row[1]:
+            model_name = model_row[1]
+        if not cleaned_capacity and model_row[2]:
+            cleaned_capacity = model_row[2]
+        return resolved_id, model_name, cleaned_capacity
+
+    if not cleaned_capacity and canonical_spec:
+        cleaned_capacity = canonical_spec[1]
+    return None, model_name, cleaned_capacity
 
 
 def row_to_machine_dict(cols, row) -> dict:
@@ -124,11 +165,30 @@ def list_machine_models(cur) -> list[MachineModelResponse]:
         """
     )
     rows = cur.fetchall()
+    if not rows:
+        return [
+            MachineModelResponse(
+                id=code,
+                model_code=code,
+                display_name=display_name,
+                capacity=cap,
+                is_active=True,
+            )
+            for code, (display_name, cap) in _CANONICAL_MODEL_SPECS.items()
+        ]
     cols = [desc[0] for desc in cur.description]
     return [MachineModelResponse(**{**dict(zip(cols, r)), "id": str(r[0])}) for r in rows]
 
 
-def list_machines(
+def _inject_org_timezone(base_sql: str, cur) -> str:
+    tz_expr = "o.timezone" if _column_exists(cur, "organizations", "timezone") else "NULL::text"
+    return base_sql.replace(
+        "m.created_at, m.updated_at",
+        f"m.created_at, m.updated_at,\n        {tz_expr} AS org_timezone",
+    )
+
+
+def list_machine_dicts(
     cur,
     *,
     response: Response,
@@ -136,8 +196,8 @@ def list_machines(
     limit: Optional[int],
     search: Optional[str],
     current_user: dict,
-) -> list[MachineResponse]:
-    """List machines scoped to caller role with search and pagination headers."""
+) -> list[dict]:
+    """Query raw machine dicts scoped to caller role with search and pagination headers."""
     user_role = current_user.get("role")
     where_clauses = ["(m.is_deleted IS NOT TRUE)"]
     params: list = []
@@ -159,15 +219,21 @@ def list_machines(
         pagination_sql = " OFFSET %s"
         pagination_params = [skip]
 
+    need_count = limit is not None or skip > 0
+    total_count: Optional[int] = None
+    select_joined_sql = _inject_org_timezone(SQL_SELECT_MACHINE_JOINED, cur)
+    select_operator_sql = _inject_org_timezone(SQL_SELECT_OPERATOR_MACHINE_JOINED, cur)
+
     if user_role == "OEM_MANAGER":
         where_sql = " AND ".join(where_clauses)
+        if need_count:
+            cur.execute(
+                f"SELECT COUNT(*) FROM machines m LEFT JOIN organizations o ON m.organization_id = o.id WHERE {where_sql};",
+                tuple(params),
+            )
+            total_count = cur.fetchone()[0]
         cur.execute(
-            f"SELECT COUNT(*) FROM machines m LEFT JOIN organizations o ON m.organization_id = o.id WHERE {where_sql};",
-            tuple(params),
-        )
-        response.headers["X-Total-Count"] = str(cur.fetchone()[0])
-        cur.execute(
-            f"{SQL_SELECT_MACHINE_JOINED} WHERE {where_sql} ORDER BY m.created_at DESC, m.machine_code DESC{pagination_sql};",
+            f"{select_joined_sql} WHERE {where_sql} ORDER BY m.created_at DESC, m.machine_code DESC{pagination_sql};",
             tuple(params + pagination_params),
         )
     elif user_role == "OPERATOR":
@@ -177,18 +243,19 @@ def list_machines(
             return []
         where_sql = " AND ".join(where_clauses + ["m.organization_id = %s"])
         op_params = [current_user.get("id")] + params + [user_org_id]
+        if need_count:
+            cur.execute(
+                f"""
+                SELECT COUNT(*)
+                {SQL_OPERATOR_MACHINE_FROM_JOIN}
+                WHERE {where_sql};
+                """,
+                tuple(op_params),
+            )
+            total_count = cur.fetchone()[0]
         cur.execute(
             f"""
-            SELECT COUNT(*)
-            {SQL_OPERATOR_MACHINE_FROM_JOIN}
-            WHERE {where_sql};
-            """,
-            tuple(op_params),
-        )
-        response.headers["X-Total-Count"] = str(cur.fetchone()[0])
-        cur.execute(
-            f"""
-            {SQL_SELECT_OPERATOR_MACHINE_JOINED}
+            {select_operator_sql}
             WHERE {where_sql}
             ORDER BY m.created_at DESC, m.machine_code DESC{pagination_sql};
             """,
@@ -201,24 +268,51 @@ def list_machines(
             return []
         org_where = " AND ".join(where_clauses + ["m.organization_id = %s"])
         org_params = params + [user_org_id]
+        if need_count:
+            cur.execute(
+                f"SELECT COUNT(*) FROM machines m LEFT JOIN organizations o ON m.organization_id = o.id WHERE {org_where};",
+                tuple(org_params),
+            )
+            total_count = cur.fetchone()[0]
         cur.execute(
-            f"SELECT COUNT(*) FROM machines m LEFT JOIN organizations o ON m.organization_id = o.id WHERE {org_where};",
-            tuple(org_params),
-        )
-        response.headers["X-Total-Count"] = str(cur.fetchone()[0])
-        cur.execute(
-            f"{SQL_SELECT_MACHINE_JOINED} WHERE {org_where} ORDER BY m.created_at DESC, m.machine_code DESC{pagination_sql};",
+            f"{select_joined_sql} WHERE {org_where} ORDER BY m.created_at DESC, m.machine_code DESC{pagination_sql};",
             tuple(org_params + pagination_params),
         )
 
     rows = cur.fetchall()
+    response.headers["X-Total-Count"] = str(total_count if total_count is not None else len(rows))
     cols = [desc[0] for desc in cur.description]
-    return [MachineResponse(**row_to_machine_dict(cols, r)) for r in rows]
+    return [row_to_machine_dict(cols, r) for r in rows]
 
 
-def get_machine_by_identifier(cur, *, machine_id: str, current_user: dict) -> MachineResponse:
-    """Fetch a single machine by UUID, code, or serial number with tenant enforcement."""
+def list_machines(
+    cur,
+    *,
+    response: Response,
+    skip: int,
+    limit: Optional[int],
+    search: Optional[str],
+    current_user: dict,
+    tel_cur=None,
+) -> list[MachineResponse]:
+    """List machines scoped to caller role with search, telemetry enrichment, and pagination headers."""
+    machine_dicts = list_machine_dicts(
+        cur,
+        response=response,
+        skip=skip,
+        limit=limit,
+        search=search,
+        current_user=current_user,
+    )
+    enrich_machine_records(tel_cur if tel_cur is not None else cur, machine_dicts)
+    return [MachineResponse(**d) for d in machine_dicts]
+
+
+def get_machine_dict_by_identifier(cur, *, machine_id: str, current_user: dict) -> dict:
+    """Fetch raw single machine dict by UUID, code, or serial number with tenant enforcement."""
     user_role = current_user.get("role")
+    select_joined_sql = _inject_org_timezone(SQL_SELECT_MACHINE_JOINED, cur)
+    select_operator_sql = _inject_org_timezone(SQL_SELECT_OPERATOR_MACHINE_JOINED, cur)
     if user_role == "OPERATOR":
         user_org_id = current_user.get("organization_id")
         if not user_org_id:
@@ -228,7 +322,7 @@ def get_machine_by_identifier(cur, *, machine_id: str, current_user: dict) -> Ma
             )
         cur.execute(
             f"""
-            {SQL_SELECT_OPERATOR_MACHINE_JOINED}
+            {select_operator_sql}
             WHERE (m.id::text = %s OR UPPER(m.machine_code) = UPPER(%s) OR UPPER(m.serial_number) = UPPER(%s))
               AND m.organization_id = %s
               AND (m.is_deleted IS NOT TRUE);
@@ -238,12 +332,12 @@ def get_machine_by_identifier(cur, *, machine_id: str, current_user: dict) -> Ma
     elif user_role != "OEM_MANAGER":
         user_org_id = current_user.get("organization_id")
         cur.execute(
-            f"{SQL_SELECT_MACHINE_JOINED} WHERE (m.id::text = %s OR UPPER(m.machine_code) = UPPER(%s) OR UPPER(m.serial_number) = UPPER(%s)) AND m.organization_id = %s AND (m.is_deleted IS NOT TRUE);",
+            f"{select_joined_sql} WHERE (m.id::text = %s OR UPPER(m.machine_code) = UPPER(%s) OR UPPER(m.serial_number) = UPPER(%s)) AND m.organization_id = %s AND (m.is_deleted IS NOT TRUE);",
             (machine_id, machine_id, machine_id, user_org_id),
         )
     else:
         cur.execute(
-            f"{SQL_SELECT_MACHINE_JOINED} WHERE (m.id::text = %s OR UPPER(m.machine_code) = UPPER(%s) OR UPPER(m.serial_number) = UPPER(%s)) AND (m.is_deleted IS NOT TRUE);",
+            f"{select_joined_sql} WHERE (m.id::text = %s OR UPPER(m.machine_code) = UPPER(%s) OR UPPER(m.serial_number) = UPPER(%s)) AND (m.is_deleted IS NOT TRUE);",
             (machine_id, machine_id, machine_id),
         )
 
@@ -262,6 +356,13 @@ def get_machine_by_identifier(cur, *, machine_id: str, current_user: dict) -> Ma
                 detail="Access denied: You do not have permission to access this machine.",
             )
 
+    return mach_dict
+
+
+def get_machine_by_identifier(cur, *, machine_id: str, current_user: dict, tel_cur=None) -> MachineResponse:
+    """Fetch a single machine by UUID, code, or serial number with tenant enforcement."""
+    mach_dict = get_machine_dict_by_identifier(cur, machine_id=machine_id, current_user=current_user)
+    enrich_machine_records(tel_cur if tel_cur is not None else cur, [mach_dict])
     return MachineResponse(**mach_dict)
 
 
@@ -277,9 +378,14 @@ def create_machine_record(cur, *, payload: MachineCreate, current_user: dict) ->
     explicit_serial = payload.serial_number.strip().upper() if has_explicit_serial else None
     explicit_code = (payload.machine_code or payload.serial_number or "").strip().upper() if has_explicit_serial else None
 
-    raw_model = payload.model.strip()
-    model_name = _MODEL_ALIAS_MAP.get(raw_model.upper(), raw_model)
-    capacity = payload.capacity.strip() if (payload.capacity and payload.capacity.strip()) else None
+    resolved_model_id, model_name, capacity = _resolve_model_and_capacity(
+        cur, payload.model, payload.capacity
+    )
+    if not model_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Model is required.",
+        )
 
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('machines_next_code'));")
     if has_explicit_serial:
@@ -303,18 +409,6 @@ def create_machine_record(cur, *, payload: MachineCreate, current_user: dict) ->
                 else f'{col_label} "{value}" is already registered. It must be unique.'
             )
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
-
-    cur.execute(
-        "SELECT id, display_name, capacity FROM machine_models WHERE UPPER(model_code) = %s OR UPPER(display_name) = %s;",
-        (payload.model.strip().upper(), model_name.upper()),
-    )
-    model_row = cur.fetchone()
-    resolved_model_id = model_row[0] if model_row else None
-    if model_row:
-        if model_row[1]:
-            model_name = model_row[1]
-        if not capacity and model_row[2]:
-            capacity = model_row[2]
 
     try:
         cur.execute(
@@ -409,20 +503,9 @@ def update_machine_record(
                 detail=f'Serial Number "{normalized_serial}" is already registered (or was previously used).',
             )
 
-    capacity = payload.capacity
-    model_name = payload.model
-    resolved_model_id = None
-    if payload.model:
-        cur.execute(
-            "SELECT id, display_name, capacity FROM machine_models WHERE UPPER(model_code) = %s OR UPPER(display_name) = %s;",
-            (payload.model.strip().upper(), payload.model.strip().upper()),
-        )
-        m_row = cur.fetchone()
-        if m_row:
-            resolved_model_id = m_row[0]
-            model_name = m_row[1]
-            if not capacity and m_row[2]:
-                capacity = m_row[2]
+    resolved_model_id, model_name, capacity = _resolve_model_and_capacity(
+        cur, payload.model, payload.capacity
+    )
 
     is_lease_assign = "organization_id" in payload.model_fields_set
     is_lease_edit = any(

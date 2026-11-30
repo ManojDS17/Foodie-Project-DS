@@ -36,6 +36,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   try {
     response = await fetch(primaryUrl, {
       ...options,
+      cache: options.cache ?? 'no-store',
       credentials: 'include',
       headers,
     });
@@ -49,6 +50,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
       try {
         response = await fetch(fallbackUrl, {
           ...options,
+          cache: options.cache ?? 'no-store',
           credentials: 'include',
           headers,
         });
@@ -331,8 +333,8 @@ export const machinesApi = {
     return await request<MachineModel[]>('/machines/models');
   },
 
-  getById: async (id: string): Promise<Machine> => {
-    return await request<Machine>(`/machines/${id}`);
+  getById: async (id: string, signal?: AbortSignal): Promise<Machine> => {
+    return await request<Machine>(`/machines/${id}`, { signal });
   },
 
   create: async (machineData: any): Promise<Machine> => {
