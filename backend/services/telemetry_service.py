@@ -270,17 +270,29 @@ def _collect_machine_keys(machines: Sequence[Dict[str, Any]]) -> Tuple[List[str]
     return identifiers, candidates_by_id
 
 
+def _sortable_tie_id(raw_id: Any) -> Tuple[int, int, str]:
+    if raw_id is None:
+        return (0, 0, "")
+    if isinstance(raw_id, int):
+        return (1, raw_id, "")
+    raw_str = str(raw_id).strip()
+    try:
+        return (1, int(raw_str), raw_str)
+    except ValueError:
+        return (0, 0, raw_str)
+
+
 def _pick_row_for_machine(rows_by_key: Dict[str, Dict[str, Any]], keys: Sequence[str]) -> Optional[Dict[str, Any]]:
     best_row: Optional[Dict[str, Any]] = None
-    best_rank: Optional[Tuple[datetime, int]] = None
+    best_rank: Optional[Tuple[datetime, Tuple[int, int, str]]] = None
     epoch_min = datetime.min.replace(tzinfo=timezone.utc)
     for key in keys:
         row = rows_by_key.get(key)
         if not row:
             continue
         ts = _ensure_utc(row.get("ts_utc")) or epoch_min
-        tie_id = int(row.get("source_id") or row.get("id") or 0)
-        rank = (ts, tie_id)
+        raw_id = row.get("source_id") if row.get("source_id") is not None else row.get("id")
+        rank = (ts, _sortable_tie_id(raw_id))
         if best_rank is None or rank > best_rank:
             best_rank = rank
             best_row = row
@@ -296,12 +308,14 @@ def _fetch_site_timezones(tel_cur, site_ids: Sequence[str]) -> Dict[str, str]:
         and _column_exists(tel_cur, "organizations", "timezone")
     ):
         return {}
+    has_is_deleted = _column_exists(tel_cur, "organizations", "is_deleted")
+    deleted_filter = " AND (is_deleted IS NOT TRUE)" if has_is_deleted else ""
     tel_cur.execute(
-        """
+        f"""
         SELECT UPPER(client_code), timezone
         FROM public.organizations
         WHERE UPPER(client_code) = ANY(%s)
-          AND (is_deleted IS NOT TRUE)
+          {deleted_filter}
           AND timezone IS NOT NULL;
         """,
         (clean_sites,),
@@ -321,9 +335,11 @@ def _fetch_snapshot_rows_single_cte(
     tel_cur,
     identifiers: List[str],
     include_org_tz: bool,
+    org_has_is_deleted: bool = True,
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, str]]:
+    deleted_filter = " AND (o.is_deleted IS NOT TRUE)" if org_has_is_deleted else ""
     site_tz_cte = (
-        """
+        f"""
         , site_tz AS (
             SELECT DISTINCT UPPER(o.client_code) AS site_key, o.timezone
             FROM public.organizations o
@@ -334,7 +350,7 @@ def _fetch_snapshot_rows_single_cte(
                 UNION
                 SELECT UPPER(site_id) FROM latest_health WHERE site_id IS NOT NULL
             )
-              AND (o.is_deleted IS NOT TRUE)
+              {deleted_filter}
               AND o.timezone IS NOT NULL
         )
         """
@@ -460,10 +476,16 @@ def fetch_machine_telemetry_snapshot(
             _table_exists(tel_cur, "public.organizations")
             and _column_exists(tel_cur, "organizations", "timezone")
         )
+        org_has_is_deleted = (
+            _column_exists(tel_cur, "organizations", "is_deleted")
+            if include_org_tz
+            else False
+        )
         plc_by_key, energy_by_key, health_by_key, site_tz_map = _fetch_snapshot_rows_single_cte(
             tel_cur,
             identifiers,
             include_org_tz,
+            org_has_is_deleted,
         )
     else:
         is_real_pg = _is_real_pg_cursor(tel_cur)
@@ -612,15 +634,17 @@ def fetch_machine_telemetry_snapshot(
         has_halt_trip = False
 
         if plc_current is not None:
-            fault_count = 0
-            for field_name, label in _PLC_FAULT_FIELDS:
-                if plc_current.get(field_name) == 1:
-                    fault_count += 1
-                    if label not in fault_labels:
-                        fault_labels.append(label)
-                    if field_name in _PLC_HALT_TRIP_KEYS:
-                        has_halt_trip = True
-            open_faults = fault_count
+            has_any_fault_bit = any(plc_current.get(f) is not None for f, _ in _PLC_FAULT_FIELDS)
+            if has_any_fault_bit:
+                fault_count = 0
+                for field_name, label in _PLC_FAULT_FIELDS:
+                    if plc_current.get(field_name) == 1:
+                        fault_count += 1
+                        if label not in fault_labels:
+                            fault_labels.append(label)
+                        if field_name in _PLC_HALT_TRIP_KEYS:
+                            has_halt_trip = True
+                open_faults = fault_count
 
         static_op = m.get("operational_status") or "Idle"
         if str(static_op).lower() == "maintenance":
@@ -681,14 +705,21 @@ def fetch_machine_telemetry_snapshot(
             auto_mode = is_auto
             manual_mode = not is_auto
 
+        health_ts = _ensure_utc(health.get("ts_utc")) if health else None
+        health_is_fresh = (
+            health_ts is not None
+            and max((ref_now - health_ts).total_seconds(), 0.0) <= STALE_THRESHOLD_SECONDS
+        )
+        health_current = health if health_is_fresh else None
+
         system_healthy: Optional[bool] = None
         if open_faults is not None:
             health_ok = True
-            if health and health.get("status"):
-                health_ok = str(health["status"]).strip().lower() == "healthy"
+            if health_current and health_current.get("status"):
+                health_ok = str(health_current["status"]).strip().lower() == "healthy"
             system_healthy = open_faults == 0 and health_ok
-        elif health and health.get("status"):
-            system_healthy = str(health["status"]).strip().lower() == "healthy"
+        elif health_current and health_current.get("status"):
+            system_healthy = str(health_current["status"]).strip().lower() == "healthy"
 
         energy_today: Optional[float] = None
         energy_today_raw: Optional[float] = None
@@ -696,14 +727,14 @@ def fetch_machine_telemetry_snapshot(
         if energy is not None:
             zone = _get_zoneinfo(effective_tz)
             energy_ts = _ensure_utc(energy.get("ts_utc"))
-            if (
+            is_energy_today = (
                 energy_ts is not None
-                and energy.get("kwh_today") is not None
                 and energy_ts.astimezone(zone).date() == ref_now.astimezone(zone).date()
-            ):
+            )
+            if is_energy_today and energy.get("kwh_today") is not None:
                 energy_today_raw = float(energy["kwh_today"])
                 energy_today = round(energy_today_raw, 2)
-            if energy.get("w_dmd_peak") is not None:
+            if is_energy_today and energy.get("w_dmd_peak") is not None:
                 peak_demand_kw = round(float(energy["w_dmd_peak"]) / 1000.0, 2)
 
         telemetry_payload: Optional[Dict[str, Any]] = None

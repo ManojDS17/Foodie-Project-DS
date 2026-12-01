@@ -107,32 +107,34 @@ export const SettingsPage: React.FC = () => {
     return null;
   }
 
-  // Strict digit-only sanitizer and validator
   const handleTimeoutInput = (
     value: string,
     setter: (val: string) => void,
     errorSetter: (err: string | null) => void
   ) => {
-    if (/[^0-9]/.test(value)) {
-      errorSetter('Only numbers are allowed. Decimal points, signs (+, -), and symbols are not permitted.');
-    } else {
+    if (value === '') {
+      setter('');
       errorSetter(null);
-    }
-
-    // Keep only numeric digits 0-9
-    const sanitized = value.replace(/[^0-9]/g, '');
-
-    // Prevent leading zeroes unless input is solely 0
-    const cleanDigits = sanitized.replace(/^0+(?=\d)/, '');
-
-    // Range check: maximum 1440 minutes (24 hours)
-    if (cleanDigits && parseInt(cleanDigits, 10) > 1440) {
-      errorSetter('Maximum session timeout is 1440 minutes (24 hours).');
-      setter('1440');
       return;
     }
 
+    if (/[^0-9]/.test(value)) {
+      setter(value);
+      errorSetter('Only whole numbers are allowed. Decimal points, signs (+, -), and spaces are not permitted.');
+      return;
+    }
+
+    const cleanDigits = value.replace(/^0+(?=\d)/, '');
     setter(cleanDigits);
+
+    const parsed = parseInt(cleanDigits, 10);
+    if (isNaN(parsed) || parsed <= 0) {
+      errorSetter('Please enter a valid positive number of minutes (minimum 1).');
+    } else if (parsed > 1440) {
+      errorSetter('Maximum session timeout is 1440 minutes (24 hours).');
+    } else {
+      errorSetter(null);
+    }
   };
 
   const handleReset = () => {
@@ -148,24 +150,34 @@ export const SettingsPage: React.FC = () => {
     let hasError = false;
 
     if (sessionTimeoutStr) {
-      const parsed = parseInt(sessionTimeoutStr, 10);
-      if (isNaN(parsed) || parsed <= 0) {
-        setSessionTimeoutError('Please enter a valid positive number of minutes (minimum 1).');
+      if (/[^0-9]/.test(sessionTimeoutStr)) {
+        setSessionTimeoutError('Only whole numbers are allowed. Decimal points, signs (+, -), and spaces are not permitted.');
         hasError = true;
-      } else if (parsed > 1440) {
-        setSessionTimeoutError('Maximum session timeout is 1440 minutes (24 hours).');
-        hasError = true;
+      } else {
+        const parsed = parseInt(sessionTimeoutStr, 10);
+        if (isNaN(parsed) || parsed <= 0) {
+          setSessionTimeoutError('Please enter a valid positive number of minutes (minimum 1).');
+          hasError = true;
+        } else if (parsed > 1440) {
+          setSessionTimeoutError('Maximum session timeout is 1440 minutes (24 hours).');
+          hasError = true;
+        }
       }
     }
 
     if (isOem && fallbackTimeoutStr) {
-      const parsedFallback = parseInt(fallbackTimeoutStr, 10);
-      if (isNaN(parsedFallback) || parsedFallback <= 0) {
-        setFallbackTimeoutError('Please enter a valid positive number of minutes (minimum 1).');
+      if (/[^0-9]/.test(fallbackTimeoutStr)) {
+        setFallbackTimeoutError('Only whole numbers are allowed. Decimal points, signs (+, -), and spaces are not permitted.');
         hasError = true;
-      } else if (parsedFallback > 1440) {
-        setFallbackTimeoutError('Maximum session timeout is 1440 minutes (24 hours).');
-        hasError = true;
+      } else {
+        const parsedFallback = parseInt(fallbackTimeoutStr, 10);
+        if (isNaN(parsedFallback) || parsedFallback <= 0) {
+          setFallbackTimeoutError('Please enter a valid positive number of minutes (minimum 1).');
+          hasError = true;
+        } else if (parsedFallback > 1440) {
+          setFallbackTimeoutError('Maximum session timeout is 1440 minutes (24 hours).');
+          hasError = true;
+        }
       }
     }
 
@@ -280,11 +292,12 @@ export const SettingsPage: React.FC = () => {
                   inputMode="numeric"
                   pattern="[0-9]*"
                   value={sessionTimeoutStr}
+                  disabled={isSaving}
                   onChange={(e) =>
                     handleTimeoutInput(e.target.value, setSessionTimeoutStr, setSessionTimeoutError)
                   }
                   placeholder="e.g. 15"
-                  className={`w-full px-3.5 py-2.5 pr-20 rounded-xl border text-xs font-medium transition-colors ${
+                  className={`w-full px-3.5 py-2.5 pr-20 rounded-xl border text-xs font-medium transition-colors disabled:bg-surface-hover disabled:cursor-not-allowed ${
                     sessionTimeoutError
                       ? 'border-primary bg-primary-light text-status-fault-text focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary'
                       : 'border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground'
@@ -334,11 +347,12 @@ export const SettingsPage: React.FC = () => {
                       inputMode="numeric"
                       pattern="[0-9]*"
                       value={fallbackTimeoutStr}
+                      disabled={isSaving}
                       onChange={(e) =>
                         handleTimeoutInput(e.target.value, setFallbackTimeoutStr, setFallbackTimeoutError)
                       }
                       placeholder="e.g. 30"
-                      className={`w-full px-3.5 py-2.5 pr-20 rounded-xl border text-xs font-medium transition-colors ${
+                      className={`w-full px-3.5 py-2.5 pr-20 rounded-xl border text-xs font-medium transition-colors disabled:bg-surface-hover disabled:cursor-not-allowed ${
                         fallbackTimeoutError
                           ? 'border-primary bg-primary-light text-status-fault-text focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary'
                           : 'border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground'

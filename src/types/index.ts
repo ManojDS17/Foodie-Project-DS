@@ -90,9 +90,9 @@ export interface User {
   deleted_at?: string;
   company_name?: string | null;
   client_code?: string | null;
-  must_change_password?: boolean;
-  two_factor_enabled?: boolean;
-  two_factor_setup_required?: boolean;
+  must_change_password?: boolean | null;
+  two_factor_enabled?: boolean | null;
+  two_factor_setup_required?: boolean | null;
   last_login_at?: string | null;
   created_by?: string;
   created_by_name?: string | null;

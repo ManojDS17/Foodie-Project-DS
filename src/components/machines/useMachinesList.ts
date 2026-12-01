@@ -26,7 +26,7 @@ export function useMachinesList({ isOem, pauseRefresh = false, onToast }: UseMac
   const urlSearchQuery = searchParams.get('search') || searchParams.get('q') || '';
   const targetMachineParam = searchParams.get('select') || searchParams.get('serial');
 
-  const cacheKey = `machines-list:${user?.id || ''}:${isOem}`;
+  const cacheKey = `machines-list:${user?.id || ''}:${user?.organization_id || ''}:${isOem}`;
   const initialCached = user?.id
     ? getCachedValue<{ machineList: Machine[]; orgList: Organization[] }>(cacheKey)
     : undefined;
@@ -53,6 +53,7 @@ export function useMachinesList({ isOem, pauseRefresh = false, onToast }: UseMac
   );
   const [isDeleting, setIsDeleting] = useState(false);
   const hasLoadedRef = useRef(Boolean(initialCached));
+  const fetchGenRef = useRef(0);
   const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
 
   if (cacheKey !== prevCacheKey) {
@@ -68,10 +69,11 @@ export function useMachinesList({ isOem, pauseRefresh = false, onToast }: UseMac
 
   const fetchData = useCallback(
     async (showSpinner = false, signal?: AbortSignal, silent = false): Promise<boolean> => {
+      const reqGen = ++fetchGenRef.current;
       if (showSpinner) setIsLoading(true);
       try {
         const bundle = await fetchMachinesPageBundle(isOem, signal);
-        if (signal?.aborted) return false;
+        if (signal?.aborted || reqGen !== fetchGenRef.current) return false;
         hasLoadedRef.current = true;
         setCachedValue(cacheKey, bundle);
         setMachines(bundle.machineList);
@@ -79,14 +81,14 @@ export function useMachinesList({ isOem, pauseRefresh = false, onToast }: UseMac
         setLoadError(null);
         return true;
       } catch (err: any) {
-        if (err?.name === 'AbortError' || signal?.aborted) return false;
+        if (err?.name === 'AbortError' || signal?.aborted || reqGen !== fetchGenRef.current) return false;
         console.error('Failed to load fleet machines data:', err);
         if (!silent || !hasLoadedRef.current) {
           setLoadError(err?.message || 'Unable to load fleet machines. Please try again.');
         }
         return false;
       } finally {
-        if (!signal?.aborted) setIsLoading(false);
+        if (!signal?.aborted && reqGen === fetchGenRef.current) setIsLoading(false);
       }
     },
     [cacheKey, isOem]
@@ -96,10 +98,11 @@ export function useMachinesList({ isOem, pauseRefresh = false, onToast }: UseMac
     hasLoadedRef.current = Boolean(
       user?.id && getCachedValue<{ machineList: Machine[]; orgList: Organization[] }>(cacheKey)
     );
+    const reqGen = ++fetchGenRef.current;
     const controller = new AbortController();
     fetchMachinesPageBundle(isOem, controller.signal)
       .then((bundle) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || reqGen !== fetchGenRef.current) return;
         hasLoadedRef.current = true;
         setCachedValue(cacheKey, bundle);
         setMachines(bundle.machineList);
@@ -107,14 +110,14 @@ export function useMachinesList({ isOem, pauseRefresh = false, onToast }: UseMac
         setLoadError(null);
       })
       .catch((err: any) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (err?.name === 'AbortError' || controller.signal.aborted || reqGen !== fetchGenRef.current) return;
         console.error('Failed to load fleet machines data:', err);
         if (!hasLoadedRef.current) {
           setLoadError(err?.message || 'Unable to load fleet machines. Please try again.');
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setIsLoading(false);
+        if (!controller.signal.aborted && reqGen === fetchGenRef.current) setIsLoading(false);
       });
     return () => controller.abort();
   }, [cacheKey, isOem, user?.id]);
@@ -282,6 +285,7 @@ export function useMachinesList({ isOem, pauseRefresh = false, onToast }: UseMac
     setIsDeleting(true);
     try {
       await machinesApi.delete(deletingMachine.id);
+      fetchGenRef.current += 1;
       invalidateCachedValue(cacheKey);
       setMachines((prev) => prev.filter((m) => m.id !== deletingMachine.id));
       if (selectedMachine?.id === deletingMachine.id) {

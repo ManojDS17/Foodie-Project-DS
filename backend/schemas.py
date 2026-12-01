@@ -336,10 +336,22 @@ def validate_website_url(v: Optional[str]) -> Optional[str]:
         raise ValueError('Website URL cannot exceed 200 characters.')
     if re.search(r'\s', clean):
         raise ValueError('Website URL cannot contain spaces.')
-    if '://' in clean and not re.match(r'^https?://', clean, re.IGNORECASE):
+    leading_scheme_match = re.match(r'^([a-zA-Z][a-zA-Z0-9+.-]*)://', clean)
+    if leading_scheme_match:
+        if leading_scheme_match.group(1).lower() not in ('http', 'https'):
+            raise ValueError('Website URL must start with http:// or https://.')
+        candidate = clean
+    elif re.match(r'^(?:javascript|data|vbscript|file|mailto):', clean, re.IGNORECASE):
         raise ValueError('Website URL must start with http:// or https://.')
-    candidate = clean if re.match(r'^https?://', clean, re.IGNORECASE) else f'https://{clean}'
+    else:
+        candidate = f'https://{clean}'
     parsed = urlparse(candidate)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError('Please enter a valid website URL port (1-65535).')
+    if port is not None and (port < 1 or port > 65535):
+        raise ValueError('Please enter a valid website URL port (1-65535).')
     host = parsed.hostname or ''
     if parsed.scheme not in ('http', 'https') or not host or '.' not in host or host.startswith('.') or host.endswith('.') or '..' in host:
         raise ValueError('Please enter a valid website URL (e.g. https://example.com).')

@@ -712,18 +712,6 @@ def bulk_delete_organizations(payload: BulkDeleteRequest, current_user: dict = D
             )
 
         cur.execute("""
-            UPDATE users
-            SET is_active = FALSE,
-                is_deleted = TRUE,
-                deleted_at = CURRENT_TIMESTAMP,
-                deleted_by = %s,
-                token_version = token_version + 1
-            WHERE organization_id::text = ANY(%s) AND (is_deleted IS NOT TRUE);
-        """, (current_user.get("id"), payload.ids))
-        for oid in payload.ids:
-            revoke_org_sessions(cur, oid)
-
-        cur.execute("""
             UPDATE organizations
             SET is_deleted = TRUE,
                 deleted_at = CURRENT_TIMESTAMP,
@@ -734,6 +722,19 @@ def bulk_delete_organizations(payload: BulkDeleteRequest, current_user: dict = D
             RETURNING id;
         """, (current_user.get("id"), payload.ids))
         deleted_ids = [str(r[0]) for r in cur.fetchall()]
+
+        if deleted_ids:
+            cur.execute("""
+                UPDATE users
+                SET is_active = FALSE,
+                    is_deleted = TRUE,
+                    deleted_at = CURRENT_TIMESTAMP,
+                    deleted_by = %s,
+                    token_version = token_version + 1
+                WHERE organization_id = ANY(%s::uuid[]) AND (is_deleted IS NOT TRUE);
+            """, (current_user.get("id"), deleted_ids))
+            for deleted_id in deleted_ids:
+                revoke_org_sessions(cur, deleted_id)
 
     for deleted_id in deleted_ids:
         invalidate_user_auth_cache(organization_id=deleted_id)

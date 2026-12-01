@@ -466,9 +466,10 @@ def run_schema_migrations(cur, *, apply_destructive_cleanup: bool = False):
 
         CREATE TABLE IF NOT EXISTS rate_limit_events (
             id BIGSERIAL PRIMARY KEY,
-            rate_key VARCHAR(255) NOT NULL,
+            rate_key TEXT NOT NULL,
             created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+        ALTER TABLE rate_limit_events ALTER COLUMN rate_key TYPE TEXT;
         CREATE INDEX IF NOT EXISTS idx_rle_key_created ON rate_limit_events(rate_key, created_at);
     """)
 
@@ -504,6 +505,7 @@ _REQUIRED_COLUMNS = (
     ("users", "must_change_password"),
     ("users", "two_factor_enabled"),
     ("users", "two_factor_setup_required"),
+    ("user_two_factor", "last_verified_counter"),
     ("users", "reset_token"),
     ("users", "reset_token_expires_at"),
     ("users", "is_deleted"),

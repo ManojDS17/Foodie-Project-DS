@@ -42,7 +42,7 @@ export const ClientDashboardView: React.FC = () => {
   const { user } = useAuth();
   const isOperator = user?.role === 'OPERATOR';
 
-  const cacheKey = `client-dashboard:${user?.id || ''}`;
+  const cacheKey = `client-dashboard:${user?.id || ''}:${user?.organization_id || ''}:${user?.role || ''}`;
   const initialCachedBundle = user?.id
     ? getCachedValue<{ stats: DashboardStats; machineList: Machine[] }>(cacheKey)
     : undefined;
@@ -58,6 +58,7 @@ export const ClientDashboardView: React.FC = () => {
   const [selectedMachine, setSelectedMachine] = useState<Machine | null>(null);
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
   const hasLoadedRef = useRef(Boolean(initialCachedBundle));
+  const scopeGenRef = useRef(0);
   const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
 
   if (cacheKey !== prevCacheKey) {
@@ -67,14 +68,17 @@ export const ClientDashboardView: React.FC = () => {
       : undefined;
     setDashboardStats(nextCached?.stats ?? null);
     setMachines(nextCached?.machineList ?? []);
+    setSelectedMachine(null);
+    setActiveMenuId(null);
     setIsLoading(!nextCached);
     setLoadError(null);
   }
 
   const loadDashboard = useCallback(async (signal?: AbortSignal, silent = false): Promise<boolean> => {
+    const reqGen = ++scopeGenRef.current;
     try {
       const bundle = await fetchClientDashboardBundle(signal);
-      if (signal?.aborted) return false;
+      if (signal?.aborted || reqGen !== scopeGenRef.current) return false;
       hasLoadedRef.current = true;
       setCachedValue(cacheKey, bundle);
       setDashboardStats(bundle.stats);
@@ -82,14 +86,14 @@ export const ClientDashboardView: React.FC = () => {
       setLoadError(null);
       return true;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted) return false;
+      if (err?.name === 'AbortError' || signal?.aborted || reqGen !== scopeGenRef.current) return false;
       console.error('Error fetching client dashboard data:', err);
       if (!silent || !hasLoadedRef.current) {
         setLoadError(err?.message || 'Unable to load dashboard equipment data. Please try again.');
       }
       return false;
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && reqGen === scopeGenRef.current) {
         setIsLoading(false);
       }
     }
@@ -99,10 +103,11 @@ export const ClientDashboardView: React.FC = () => {
     hasLoadedRef.current = Boolean(
       user?.id && getCachedValue<{ stats: DashboardStats; machineList: Machine[] }>(cacheKey)
     );
+    const reqGen = ++scopeGenRef.current;
     const controller = new AbortController();
     fetchClientDashboardBundle(controller.signal)
       .then((bundle) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || reqGen !== scopeGenRef.current) return;
         hasLoadedRef.current = true;
         setCachedValue(cacheKey, bundle);
         setDashboardStats(bundle.stats);
@@ -110,14 +115,14 @@ export const ClientDashboardView: React.FC = () => {
         setLoadError(null);
       })
       .catch((err: any) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (err?.name === 'AbortError' || controller.signal.aborted || reqGen !== scopeGenRef.current) return;
         console.error('Error fetching client dashboard data:', err);
         if (!hasLoadedRef.current) {
           setLoadError(err?.message || 'Unable to load dashboard equipment data. Please try again.');
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setIsLoading(false);
+        if (!controller.signal.aborted && reqGen === scopeGenRef.current) setIsLoading(false);
       });
     return () => controller.abort();
   }, [cacheKey, user?.id]);

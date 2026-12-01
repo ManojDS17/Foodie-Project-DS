@@ -15,14 +15,28 @@ export function validateWebsiteUrl(raw: string): string | null {
   if (/\s/.test(trimmed)) {
     return 'Website URL must not contain spaces.';
   }
-  if (trimmed.includes('://') && !/^https?:\/\//i.test(trimmed)) {
+  const leadingSchemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
+  let candidate: string;
+  if (leadingSchemeMatch) {
+    if (leadingSchemeMatch[1].toLowerCase() !== 'http' && leadingSchemeMatch[1].toLowerCase() !== 'https') {
+      return 'Website URL must start with http:// or https://.';
+    }
+    candidate = trimmed;
+  } else if (/^(?:javascript|data|vbscript|file|mailto):/i.test(trimmed)) {
     return 'Website URL must start with http:// or https://.';
+  } else {
+    candidate = `https://${trimmed}`;
   }
-  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return 'Website URL must start with http:// or https://.';
+    }
+    if (parsed.port) {
+      const portNum = Number(parsed.port);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return 'Enter a valid website URL port (1-65535).';
+      }
     }
     const host = parsed.hostname;
     if (!host || !host.includes('.') || host.startsWith('.') || host.endsWith('.') || host.includes('..')) {

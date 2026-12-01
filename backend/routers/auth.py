@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import logging
 import os
@@ -119,48 +120,95 @@ def _is_org_suspended(
     )
 
 
+def _rate_key_hash(raw_key: str) -> str:
+    """Store a fixed 64-char SHA-256 hex digest so arbitrarily long email+IP keys never truncate or overflow."""
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def _lock_rate_keys(cur, *raw_keys: str) -> None:
+    """Acquire transaction-scoped advisory locks in sorted order to serialize rate-limit checks and writes."""
+    for hashed in sorted({_rate_key_hash(k) for k in raw_keys}):
+        lock_id = int.from_bytes(bytes.fromhex(hashed[:16]), "big", signed=True)
+        cur.execute("SELECT pg_advisory_xact_lock(%s);", (lock_id,))
+
+
 def _count_rate_events(cur, rate_key: str, window_seconds: int) -> int:
+    key_hash = _rate_key_hash(rate_key)
     cur.execute(
         "DELETE FROM rate_limit_events WHERE rate_key = %s AND created_at < CURRENT_TIMESTAMP - (%s * INTERVAL '1 second');",
-        (rate_key, window_seconds),
+        (key_hash, window_seconds),
     )
-    cur.execute("SELECT COUNT(*) FROM rate_limit_events WHERE rate_key = %s;", (rate_key,))
+    cur.execute("SELECT COUNT(*) FROM rate_limit_events WHERE rate_key = %s;", (key_hash,))
     return int(cur.fetchone()[0])
 
 
 def _record_rate_event(cur, rate_key: str) -> None:
-    cur.execute("INSERT INTO rate_limit_events (rate_key) VALUES (%s);", (rate_key,))
+    cur.execute("INSERT INTO rate_limit_events (rate_key) VALUES (%s);", (_rate_key_hash(rate_key),))
 
 
 def _clear_rate_events(cur, *rate_keys: str) -> None:
     if not rate_keys:
         return
-    cur.execute("DELETE FROM rate_limit_events WHERE rate_key = ANY(%s);", (list(rate_keys),))
+    hashed_keys = [_rate_key_hash(k) for k in rate_keys]
+    cur.execute("DELETE FROM rate_limit_events WHERE rate_key = ANY(%s);", (hashed_keys,))
 
 
 def _is_login_rate_limited(cur, email: str, client_ip: str) -> bool:
-    per_ip_count = _count_rate_events(cur, f"login:{email}:{client_ip}", LOCKOUT_WINDOW_SECONDS)
+    pair_key = f"login:{email}:{client_ip}"
+    email_key = f"login_email:{email}"
+    _lock_rate_keys(cur, pair_key, email_key)
+    per_ip_count = _count_rate_events(cur, pair_key, LOCKOUT_WINDOW_SECONDS)
     if per_ip_count >= MAX_FAILED_LOGINS_PER_IP:
         return True
-    per_email_count = _count_rate_events(cur, f"login_email:{email}", LOCKOUT_WINDOW_SECONDS)
+    per_email_count = _count_rate_events(cur, email_key, LOCKOUT_WINDOW_SECONDS)
     return per_email_count >= MAX_FAILED_LOGINS_PER_EMAIL
 
 
 def _is_forgot_rate_limited(cur, email: str, client_ip: str) -> bool:
-    per_pair = _count_rate_events(cur, f"forgot:{email}:{client_ip}", FORGOT_WINDOW_SECONDS)
+    pair_key = f"forgot:{email}:{client_ip}"
+    ip_key = f"forgot_ip:{client_ip}"
+    _lock_rate_keys(cur, pair_key, ip_key)
+    per_pair = _count_rate_events(cur, pair_key, FORGOT_WINDOW_SECONDS)
     if per_pair >= MAX_FORGOT_PER_EMAIL_IP:
         return True
-    per_ip = _count_rate_events(cur, f"forgot_ip:{client_ip}", FORGOT_WINDOW_SECONDS)
+    per_ip = _count_rate_events(cur, ip_key, FORGOT_WINDOW_SECONDS)
     return per_ip >= MAX_FORGOT_PER_IP
 
 
 def _is_otp_rate_limited(cur, user_id: str) -> bool:
-    return _count_rate_events(cur, f"otp:{user_id}", OTP_WINDOW_SECONDS) >= MAX_OTP_ATTEMPTS
+    otp_key = f"otp:{user_id}"
+    _lock_rate_keys(cur, otp_key)
+    return _count_rate_events(cur, otp_key, OTP_WINDOW_SECONDS) >= MAX_OTP_ATTEMPTS
 
 
 def _otp_remaining_attempts(cur, user_id: str) -> int:
     used = _count_rate_events(cur, f"otp:{user_id}", OTP_WINDOW_SECONDS)
     return max(0, MAX_OTP_ATTEMPTS - used)
+
+
+def _record_completed_login(cur, user_dict: dict, client_ip: str, user_agent: str) -> None:
+    """Record a completed authentication event and advance last_login_at atomically."""
+    is_first_login = user_dict.get("last_login_at") is None
+    cur.execute(
+        """
+        INSERT INTO login_audit_logs (
+            user_id, email, role, organization_id, invited_by_user_id, invited_by_org_id,
+            is_first_login, ip_address, user_agent, login_timestamp
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+        """,
+        (
+            user_dict["id"],
+            user_dict["email"],
+            user_dict["role"],
+            user_dict.get("organization_id"),
+            user_dict.get("created_by"),
+            user_dict.get("organization_id"),
+            is_first_login,
+            client_ip,
+            user_agent,
+        ),
+    )
+    cur.execute("UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = %s;", (user_dict["id"],))
 
 
 def find_matching_totp_counter(secret_key: str, code: str, valid_window: int = 1) -> Optional[int]:
@@ -241,33 +289,17 @@ def login(payload: LoginRequest, request: Request, response: Response):
                             user_dict["client_code"] = org_row[1]
 
                 if not err_status:
-                    is_first_login = user_dict.get("last_login_at") is None
-                    cur.execute("""
-                        INSERT INTO login_audit_logs (
-                            user_id, email, role, organization_id, invited_by_user_id, invited_by_org_id,
-                            is_first_login, ip_address, user_agent, login_timestamp
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
-                    """, (
-                        user_dict["id"],
-                        user_dict["email"],
-                        user_dict["role"],
-                        user_dict.get("organization_id"),
-                        user_dict.get("created_by"),
-                        user_dict.get("organization_id"),
-                        is_first_login,
-                        client_ip,
-                        user_agent,
-                    ))
-
-                    cur.execute("UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = %s;", (user_dict["id"],))
-
                     must_change = bool(user_dict.get("must_change_password"))
                     two_fa_enabled = bool(user_dict.get("two_factor_enabled"))
                     two_fa_setup_required = bool(user_dict.get("two_factor_setup_required"))
 
                     if must_change:
                         issued_cookie_token, expire_dt = issue_session_token_with_expiry(
-                            cur, user_dict, request, must_change_password=True
+                            cur,
+                            user_dict,
+                            request,
+                            must_change_password=True,
+                            remember_me=payload.remember_me,
                         )
                         user_dict.pop("password_hash", None)
                         user_dict["id"] = str(user_dict["id"])
@@ -283,7 +315,12 @@ def login(payload: LoginRequest, request: Request, response: Response):
                             temp_token=None,
                         )
                     elif two_fa_setup_required and not two_fa_enabled:
-                        issued_cookie_token, expire_dt = issue_session_token_with_expiry(cur, user_dict, request)
+                        issued_cookie_token, expire_dt = issue_session_token_with_expiry(
+                            cur,
+                            user_dict,
+                            request,
+                            remember_me=payload.remember_me,
+                        )
                         user_dict.pop("password_hash", None)
                         user_dict["id"] = str(user_dict["id"])
                         if user_dict.get("organization_id"):
@@ -322,6 +359,7 @@ def login(payload: LoginRequest, request: Request, response: Response):
                                     "email": user_dict["email"],
                                     "type": "2fa_challenge",
                                     "token_version": user_dict.get("token_version", 1),
+                                    "remember_me": bool(payload.remember_me),
                                 },
                                 expires_delta=timedelta(minutes=10),
                             )
@@ -335,7 +373,13 @@ def login(payload: LoginRequest, request: Request, response: Response):
                                 temp_token=temp_token,
                             )
                         else:
-                            issued_cookie_token, expire_dt = issue_session_token_with_expiry(cur, user_dict, request)
+                            _record_completed_login(cur, user_dict, client_ip, user_agent)
+                            issued_cookie_token, expire_dt = issue_session_token_with_expiry(
+                                cur,
+                                user_dict,
+                                request,
+                                remember_me=payload.remember_me,
+                            )
                             user_dict.pop("password_hash", None)
                             user_dict["id"] = str(user_dict["id"])
                             if user_dict.get("organization_id"):
@@ -467,9 +511,9 @@ def forgot_password(payload: ForgotPasswordRequest, request: Request):
                 """
                 UPDATE users
                 SET reset_token = NULL, reset_token_expires_at = NULL
-                WHERE id = %s;
+                WHERE id = %s AND reset_token = %s;
                 """,
-                (user_id,),
+                (user_id, hashed_token),
             )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -605,15 +649,33 @@ def set_initial_password(
     response_payload = None
     issued_cookie_token: Optional[str] = None
     clear_cookie = False
+    remember_me = bool(current_user.get("remember_me", False))
+    expected_token_version = int(current_user.get("token_version") or 1)
 
     with get_db_cursor(commit=True) as cur:
-        cur.execute("SELECT password_hash, two_factor_enabled FROM users WHERE id = %s;", (current_user["id"],))
+        cur.execute(
+            """
+            SELECT password_hash, two_factor_enabled, must_change_password, token_version
+            FROM users
+            WHERE id = %s FOR UPDATE;
+            """,
+            (current_user["id"],),
+        )
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User account not found.")
 
-        current_hash = row[0]
-        already_has_2fa = bool(row[1])
+        current_hash, already_has_2fa, must_change_flag, db_token_version = (
+            row[0],
+            bool(row[1]),
+            bool(row[2]),
+            int(row[3] or 1),
+        )
+        if not must_change_flag or db_token_version != expected_token_version:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Initial password setup is not required or has already been completed.",
+            )
 
         if verify_password(new_pwd, current_hash):
             raise HTTPException(
@@ -634,11 +696,19 @@ def set_initial_password(
                 reset_token_expires_at = NULL,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = %s
+              AND must_change_password IS TRUE
+              AND token_version = %s
             RETURNING token_version;
             """,
-            (new_hash, not already_has_2fa, current_user["id"]),
+            (new_hash, not already_has_2fa, current_user["id"], expected_token_version),
         )
-        new_token_version = cur.fetchone()[0]
+        updated_row = cur.fetchone()
+        if not updated_row:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Initial password setup has already been completed.",
+            )
+        new_token_version = updated_row[0]
         revoke_all_user_sessions(cur, str(current_user["id"]))
 
         if already_has_2fa:
@@ -649,6 +719,7 @@ def set_initial_password(
                     "email": current_user["email"],
                     "type": "2fa_challenge",
                     "token_version": new_token_version,
+                    "remember_me": remember_me,
                 },
                 expires_delta=timedelta(minutes=10),
             )
@@ -672,7 +743,12 @@ def set_initial_password(
                     user_session_info["company_name"] = org_row[0]
                     user_session_info["client_code"] = org_row[1]
 
-            issued_cookie_token, expire_dt = issue_session_token_with_expiry(cur, user_session_info, request)
+            issued_cookie_token, expire_dt = issue_session_token_with_expiry(
+                cur,
+                user_session_info,
+                request,
+                remember_me=remember_me,
+            )
             response_payload = {
                 "success": True,
                 "token": None,
@@ -684,7 +760,7 @@ def set_initial_password(
 
     invalidate_user_auth_cache(user_id=str(current_user["id"]))
     if issued_cookie_token:
-        _set_auth_cookie(response, request, issued_cookie_token, remember_me=True)
+        _set_auth_cookie(response, request, issued_cookie_token, remember_me=remember_me)
     elif clear_cookie:
         _clear_auth_cookie(response, request)
     return response_payload
@@ -804,6 +880,12 @@ def verify_2fa_setup(
                             """,
                             (current_user["id"],),
                         )
+                        _record_completed_login(
+                            cur,
+                            current_user,
+                            get_client_ip(request),
+                            request.headers.get("user-agent", ""),
+                        )
 
                         user_agent = request.headers.get("user-agent", "")
                         device_trust_token = create_access_token(
@@ -843,6 +925,7 @@ def verify_2fa_login(payload: TwoFactorLoginVerifyRequest, request: Request, res
     if len(clean_code) != 6:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Verification code must be exactly 6 digits.")
 
+    remember_me = bool(token_payload.get("remember_me", False))
     err_status = None
     err_detail = None
     response_obj = None
@@ -852,7 +935,7 @@ def verify_2fa_login(payload: TwoFactorLoginVerifyRequest, request: Request, res
         cur.execute(
             """
             SELECT u.id, u.organization_id, u.email, u.first_name, u.last_name, u.role,
-                   u.phone_number, u.is_active, u.is_deleted, u.token_version, u.must_change_password,
+                   u.phone_number, u.is_active, u.is_deleted, u.last_login_at, u.token_version, u.must_change_password,
                    u.two_factor_enabled, u.two_factor_setup_required, u.created_by,
                    o.is_active AS org_is_active, o.is_deleted AS org_is_deleted, o.status AS org_status,
                    o.company_name, o.client_code,
@@ -942,26 +1025,14 @@ def verify_2fa_login(payload: TwoFactorLoginVerifyRequest, request: Request, res
                 else:
                     client_ip = get_client_ip(request)
                     user_agent = request.headers.get("user-agent", "")
-                    cur.execute(
-                        """
-                        INSERT INTO login_audit_logs (
-                            user_id, email, role, organization_id, invited_by_user_id, invited_by_org_id,
-                            is_first_login, ip_address, user_agent, login_timestamp
-                        ) VALUES (%s, %s, %s, %s, %s, %s, FALSE, %s, %s, CURRENT_TIMESTAMP);
-                        """,
-                        (
-                            user_dict["id"],
-                            user_dict["email"],
-                            user_dict["role"],
-                            user_dict.get("organization_id"),
-                            user_dict.get("created_by"),
-                            user_dict.get("organization_id"),
-                            client_ip,
-                            user_agent,
-                        ),
-                    )
+                    _record_completed_login(cur, user_dict, client_ip, user_agent)
 
-                    issued_cookie_token, expire_dt = issue_session_token_with_expiry(cur, user_dict, request)
+                    issued_cookie_token, expire_dt = issue_session_token_with_expiry(
+                        cur,
+                        user_dict,
+                        request,
+                        remember_me=remember_me,
+                    )
 
                     device_trust_token = None
                     if payload.trust_device:
@@ -995,5 +1066,5 @@ def verify_2fa_login(payload: TwoFactorLoginVerifyRequest, request: Request, res
     if err_status:
         raise HTTPException(status_code=err_status, detail=err_detail)
     if issued_cookie_token:
-        _set_auth_cookie(response, request, issued_cookie_token, remember_me=True)
+        _set_auth_cookie(response, request, issued_cookie_token, remember_me=remember_me)
     return response_obj

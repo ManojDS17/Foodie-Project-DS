@@ -144,7 +144,12 @@ export const LoginPage: React.FC = () => {
 
     setIsLoading(true);
     try {
-      const deviceTrustToken = localStorage.getItem('foodie:device_trust_token') || undefined;
+      let deviceTrustToken: string | undefined;
+      try {
+        deviceTrustToken = localStorage.getItem('foodie:device_trust_token') || undefined;
+      } catch {
+        deviceTrustToken = undefined;
+      }
       const res = await login(email.trim(), password, deviceTrustToken, keepSignedIn);
       if (res.must_change_password) {
         if (res.user) setAuthUser(res.user);
@@ -160,7 +165,11 @@ export const LoginPage: React.FC = () => {
       }
       if (res.requires_2fa) {
         if (deviceTrustToken) {
-          localStorage.removeItem('foodie:device_trust_token');
+          try {
+            localStorage.removeItem('foodie:device_trust_token');
+          } catch {
+            // Ignore storage access errors in restricted browser contexts.
+          }
         }
         setTemp2FAToken(res.temp_token || '');
         setView('ENTER_2FA_CODE');
@@ -224,7 +233,11 @@ export const LoginPage: React.FC = () => {
     try {
       const res = await authApi.verify2FALogin(temp2FAToken, code, trustDevice);
       if (res.device_trust_token) {
-        localStorage.setItem('foodie:device_trust_token', res.device_trust_token);
+        try {
+          localStorage.setItem('foodie:device_trust_token', res.device_trust_token);
+        } catch {
+          // Ignore storage access errors in restricted browser contexts.
+        }
       }
       if (res.user) {
         await setSession(res.user, res.expires_at);

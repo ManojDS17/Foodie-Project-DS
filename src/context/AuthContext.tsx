@@ -91,6 +91,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     const controller = new AbortController();
+    verifyAbortRef.current?.abort();
+    verifyAbortRef.current = controller;
     const gen = sessionGenRef.current;
     clearLegacyAuthStorage();
 
@@ -118,6 +120,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         clearSessionState();
       })
       .finally(() => {
+        if (verifyAbortRef.current === controller) {
+          verifyAbortRef.current = null;
+        }
         if (!controller.signal.aborted && gen === sessionGenRef.current) {
           setIsLoading(false);
         }
@@ -145,6 +150,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const handleStorage = (event: StorageEvent) => {
       if (event.key !== 'foodie_auth_sync') return;
+      if (event.newValue) {
+        try {
+          const parsed = JSON.parse(event.newValue);
+          if (parsed && parsed.type === 'logout') {
+            clearSessionState();
+            return;
+          }
+        } catch {}
+      }
       lastVerifiedAtRef.current = 0;
       verifySession();
     };
@@ -235,12 +249,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           localStorage.removeItem('foodie_last_active_time');
         } catch {}
       }
-      authApi.logout();
-      try {
-        localStorage.setItem('foodie_auth_sync', String(Date.now()));
-      } catch {
-        // Ignore storage access errors in restricted browser contexts.
-      }
+      Promise.resolve(authApi.logout())
+        .catch(() => {})
+        .finally(() => {
+          try {
+            localStorage.setItem('foodie_auth_sync', JSON.stringify({ type: 'logout', ts: Date.now() }));
+          } catch {
+            // Ignore storage access errors in restricted browser contexts.
+          }
+        });
       clearSessionState();
     },
     [clearSessionState]

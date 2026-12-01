@@ -64,7 +64,11 @@ export const SetupTwoFactorView: React.FC<SetupTwoFactorViewProps> = ({
     try {
       const res = await authApi.verify2FASetup(code);
       if (res.device_trust_token) {
-        localStorage.setItem('foodie:device_trust_token', res.device_trust_token);
+        try {
+          localStorage.setItem('foodie:device_trust_token', res.device_trust_token);
+        } catch {
+          // Ignore storage errors in restricted browser contexts.
+        }
       }
       onSuccess();
     } catch (err: any) {

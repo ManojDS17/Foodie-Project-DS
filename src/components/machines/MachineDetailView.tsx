@@ -123,6 +123,7 @@ export const MachineDetailView: React.FC<MachineDetailViewProps> = ({
 
   const insideTemp = telemetry?.inside_temp ?? null;
   const outsideTemp = telemetry?.outside_temp ?? null;
+  const isFeedOnline = String(liveMachine.connectivity_status || '').toLowerCase() === 'online';
   const tempSummary =
     insideTemp !== null && outsideTemp !== null
       ? `Inside ${insideTemp} °C · Outside ${outsideTemp} °C`
@@ -130,6 +131,8 @@ export const MachineDetailView: React.FC<MachineDetailViewProps> = ({
       ? `Inside ${insideTemp} °C`
       : outsideTemp !== null
       ? `Outside ${outsideTemp} °C`
+      : isFeedOnline
+      ? 'Temperature unavailable'
       : 'Telemetry not connected';
   const humidity = telemetry?.humidity ?? null;
 

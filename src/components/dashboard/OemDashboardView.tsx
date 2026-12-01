@@ -33,7 +33,7 @@ export const OemDashboardView: React.FC = () => {
   const [isAddOperatorOpen, setIsAddOperatorOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; type?: 'success' | 'error' | 'info' } | null>(null);
 
-  const cacheKey = `oem-dashboard:${user?.id || ''}`;
+  const cacheKey = `oem-dashboard:${user?.id || ''}:${user?.organization_id || ''}:${user?.role || ''}`;
   const initialCachedStats = user?.id ? getCachedValue<DashboardStats>(cacheKey) : undefined;
 
   const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(
@@ -42,6 +42,7 @@ export const OemDashboardView: React.FC = () => {
   const [isLoading, setIsLoading] = useState(() => !initialCachedStats);
   const [loadError, setLoadError] = useState<string | null>(null);
   const hasLoadedRef = useRef(Boolean(initialCachedStats));
+  const scopeGenRef = useRef(0);
   const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
 
   if (cacheKey !== prevCacheKey) {
@@ -53,23 +54,24 @@ export const OemDashboardView: React.FC = () => {
   }
 
   const loadDashboard = useCallback(async (signal?: AbortSignal, silent = false): Promise<boolean> => {
+    const reqGen = ++scopeGenRef.current;
     try {
       const stats = await dashboardApi.getStats(signal);
-      if (signal?.aborted) return false;
+      if (signal?.aborted || reqGen !== scopeGenRef.current) return false;
       hasLoadedRef.current = true;
       setCachedValue(cacheKey, stats);
       setDashboardStats(stats);
       setLoadError(null);
       return true;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted) return false;
+      if (err?.name === 'AbortError' || signal?.aborted || reqGen !== scopeGenRef.current) return false;
       console.error('Error fetching OEM dashboard data:', err);
       if (!silent || !hasLoadedRef.current) {
         setLoadError(err?.message || 'Unable to load dashboard telemetry. Please try again.');
       }
       return false;
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && reqGen === scopeGenRef.current) {
         setIsLoading(false);
       }
     }
@@ -77,25 +79,26 @@ export const OemDashboardView: React.FC = () => {
 
   useEffect(() => {
     hasLoadedRef.current = Boolean(user?.id && getCachedValue<DashboardStats>(cacheKey));
+    const reqGen = ++scopeGenRef.current;
     const controller = new AbortController();
     dashboardApi
       .getStats(controller.signal)
       .then((stats) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || reqGen !== scopeGenRef.current) return;
         hasLoadedRef.current = true;
         setCachedValue(cacheKey, stats);
         setDashboardStats(stats);
         setLoadError(null);
       })
       .catch((err: any) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (err?.name === 'AbortError' || controller.signal.aborted || reqGen !== scopeGenRef.current) return;
         console.error('Error fetching OEM dashboard data:', err);
         if (!hasLoadedRef.current) {
           setLoadError(err?.message || 'Unable to load dashboard telemetry. Please try again.');
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setIsLoading(false);
+        if (!controller.signal.aborted && reqGen === scopeGenRef.current) setIsLoading(false);
       });
     return () => controller.abort();
   }, [cacheKey, user?.id]);

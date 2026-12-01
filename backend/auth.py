@@ -2,6 +2,7 @@ import hashlib
 import os
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 from dotenv import load_dotenv
@@ -230,6 +231,7 @@ def issue_session_token_with_expiry(
     user_dict: dict,
     request: Request,
     must_change_password: bool = False,
+    remember_me: bool = True,
 ) -> Tuple[str, datetime]:
     """Create a DB-backed session and sign a matching access JWT with expiry."""
     token_version = int(user_dict.get("token_version") or 1)
@@ -250,6 +252,7 @@ def issue_session_token_with_expiry(
         "client_code": user_dict.get("client_code"),
         "assigned_site_id": None,
         "token_version": token_version,
+        "remember_me": bool(remember_me),
     }
     if must_change_password:
         token_data["must_change_password"] = True
@@ -261,10 +264,15 @@ def issue_session_token(
     user_dict: dict,
     request: Request,
     must_change_password: bool = False,
+    remember_me: bool = True,
 ) -> str:
     """Create a DB-backed session and sign a matching access JWT."""
     token, _ = issue_session_token_with_expiry(
-        cur, user_dict, request, must_change_password=must_change_password
+        cur,
+        user_dict,
+        request,
+        must_change_password=must_change_password,
+        remember_me=remember_me,
     )
     return token
 
@@ -287,9 +295,14 @@ def _authenticate_request(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid token type. Access token required."
             )
-        user_id = payload.get("id")
-        session_id = payload.get("sid")
-        if not user_id or not session_id:
+        user_id_raw = payload.get("id")
+        session_id_raw = payload.get("sid")
+        if not user_id_raw or not session_id_raw:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload.")
+        try:
+            user_id = str(uuid.UUID(str(user_id_raw)))
+            session_id = str(uuid.UUID(str(session_id_raw)))
+        except ValueError:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload.")
     except HTTPException:
         raise
@@ -342,6 +355,7 @@ def _authenticate_request(
     cached_activity_at = now_utc
 
     with get_db_cursor(commit=True) as cur:
+        db_now_utc = datetime.now(timezone.utc)
         cur.execute("""
             SELECT u.id, u.organization_id, u.email, u.first_name, u.last_name, u.role,
                    u.phone_number, u.is_active, u.is_deleted, u.last_login_at, u.created_at, u.updated_at,
@@ -351,10 +365,10 @@ def _authenticate_request(
                    s.id AS session_id, s.token_version AS session_token_version,
                    s.last_activity_at, s.expires_at, s.is_revoked
             FROM users u
-            JOIN user_sessions s ON s.user_id = u.id AND s.id::text = %s
+            JOIN user_sessions s ON s.user_id = u.id AND s.id = %s::uuid
             LEFT JOIN organizations o ON u.organization_id = o.id
-            WHERE u.id::text = %s;
-        """, (str(session_id), str(user_id)))
+            WHERE u.id = %s::uuid;
+        """, (session_id, user_id))
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session not found or invalidated. Please sign in again.")
@@ -382,7 +396,7 @@ def _authenticate_request(
                 expires_at = expires_at.replace(tzinfo=timezone.utc)
                 user_dict["expires_at"] = expires_at
 
-            if user_dict.get("is_revoked") or (expires_at and expires_at <= now_utc):
+            if user_dict.get("is_revoked") or (expires_at and expires_at <= db_now_utc):
                 auth_error_status = status.HTTP_401_UNAUTHORIZED
                 auth_error_detail = "Session has expired or been revoked. Please sign in again."
             elif token_version != db_token_version or session_token_version != db_token_version:
@@ -390,19 +404,61 @@ def _authenticate_request(
                 auth_error_detail = "Token has been revoked or invalidated. Please sign in again."
             else:
                 effective_timeout_minutes = resolve_effective_timeout(cur, user_dict)
-                last_active = user_dict.get("last_activity_at")
+                raw_last_active = user_dict.get("last_activity_at")
+                last_active = raw_last_active
                 if last_active is not None:
                     if last_active.tzinfo is None:
                         last_active = last_active.replace(tzinfo=timezone.utc)
                     cached_activity_at = last_active
-                    idle_seconds = (now_utc - last_active).total_seconds()
+                    idle_seconds = (db_now_utc - last_active).total_seconds()
                     if idle_seconds >= effective_timeout_minutes * 60:
-                        revoke_user_session(cur, str(session_id))
-                        auth_error_status = status.HTTP_401_UNAUTHORIZED
-                        auth_error_detail = "Session expired due to inactivity. Please sign in again."
+                        # Conditional revocation avoids revoking a session rescued by a concurrent heartbeat
+                        cur.execute(
+                            """
+                            UPDATE user_sessions
+                            SET is_revoked = TRUE
+                            WHERE id = %s::uuid
+                              AND is_revoked = FALSE
+                              AND last_activity_at = %s
+                            RETURNING id;
+                            """,
+                            (session_id, raw_last_active),
+                        )
+                        revoked_row = cur.fetchone()
+                        if revoked_row:
+                            auth_error_status = status.HTTP_401_UNAUTHORIZED
+                            auth_error_detail = "Session expired due to inactivity. Please sign in again."
+                        else:
+                            cur.execute(
+                                "SELECT last_activity_at, is_revoked, expires_at FROM user_sessions WHERE id = %s::uuid;",
+                                (session_id,),
+                            )
+                            fresh_sess = cur.fetchone()
+                            fresh_check_now = datetime.now(timezone.utc)
+                            if not fresh_sess or fresh_sess[1]:
+                                auth_error_status = status.HTTP_401_UNAUTHORIZED
+                                auth_error_detail = "Session has expired or been revoked. Please sign in again."
+                            else:
+                                fresh_last, _, fresh_exp = fresh_sess
+                                if fresh_last and fresh_last.tzinfo is None:
+                                    fresh_last = fresh_last.replace(tzinfo=timezone.utc)
+                                if fresh_exp and fresh_exp.tzinfo is None:
+                                    fresh_exp = fresh_exp.replace(tzinfo=timezone.utc)
+                                if (fresh_exp and fresh_exp <= fresh_check_now) or (
+                                    fresh_last is not None
+                                    and (fresh_check_now - fresh_last).total_seconds() >= effective_timeout_minutes * 60
+                                ):
+                                    revoke_user_session(cur, session_id)
+                                    auth_error_status = status.HTTP_401_UNAUTHORIZED
+                                    auth_error_detail = "Session expired due to inactivity. Please sign in again."
+                                elif fresh_last is not None:
+                                    cached_activity_at = fresh_last
                     elif touch_activity and idle_seconds >= 15:
-                        cur.execute("UPDATE user_sessions SET last_activity_at = CURRENT_TIMESTAMP WHERE id = %s;", (str(session_id),))
-                        cached_activity_at = now_utc
+                        cur.execute(
+                            "UPDATE user_sessions SET last_activity_at = %s WHERE id = %s::uuid;",
+                            (db_now_utc, session_id),
+                        )
+                        cached_activity_at = db_now_utc
 
     if auth_error_status:
         invalidate_user_auth_cache(session_id=str(session_id))
@@ -444,6 +500,7 @@ def _authenticate_request(
                 )
 
     user_dict["session_id"] = str(session_id)
+    user_dict["remember_me"] = bool(payload.get("remember_me", True))
     if exp_ts is not None:
         user_dict["token_expires_at"] = datetime.fromtimestamp(float(exp_ts), tz=timezone.utc).isoformat()
     return user_dict

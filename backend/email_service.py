@@ -29,7 +29,7 @@ def get_smtp_config() -> dict:
         "host": os.getenv("SMTP_HOST", "smtp-relay.brevo.com"),
         "port": int(os.getenv("SMTP_PORT", "587")),
         "user": os.getenv("SMTP_USER", "").strip(),
-        "password": os.getenv("SMTP_PASSWORD", "").strip(),
+        "password": os.getenv("SMTP_PASSWORD", ""),
         "from_email": os.getenv("SMTP_FROM_EMAIL", "").strip(),
         "from_name": os.getenv("SMTP_FROM_NAME", "Foodie Platform").strip(),
         "frontend_url": os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/"),

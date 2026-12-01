@@ -31,7 +31,7 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedClientIdFromUrl = searchParams.get('select');
 
-  const cacheKey = `clients-list:${user?.id || ''}`;
+  const cacheKey = `clients-list:${user?.id || ''}:${user?.role || ''}`;
   const initialCached = user?.id
     ? getCachedValue<{ orgList: Organization[]; machineList: Machine[]; userList: User[] }>(cacheKey)
     : undefined;
@@ -59,6 +59,7 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
   );
 
   const hasLoadedRef = useRef(Boolean(initialCached));
+  const fetchGenRef = useRef(0);
   const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
 
   if (cacheKey !== prevCacheKey) {
@@ -74,10 +75,11 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
   }
 
   const fetchData = useCallback(async (showSpinner = false, signal?: AbortSignal, silent = false): Promise<boolean> => {
+    const reqGen = ++fetchGenRef.current;
     if (showSpinner) setIsLoading(true);
     try {
       const bundle = await fetchClientsPageBundle(signal);
-      if (signal?.aborted) return false;
+      if (signal?.aborted || reqGen !== fetchGenRef.current) return false;
       hasLoadedRef.current = true;
       setCachedValue(cacheKey, bundle);
       setOrganizations(bundle.orgList);
@@ -86,14 +88,14 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
       setLoadError(null);
       return true;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted) return false;
+      if (err?.name === 'AbortError' || signal?.aborted || reqGen !== fetchGenRef.current) return false;
       console.error('Failed to load clients data:', err);
       if (!silent || !hasLoadedRef.current) {
         setLoadError(err?.message || 'Unable to load client organizations. Please try again.');
       }
       return false;
     } finally {
-      if (!signal?.aborted) setIsLoading(false);
+      if (!signal?.aborted && reqGen === fetchGenRef.current) setIsLoading(false);
     }
   }, [cacheKey]);
 
@@ -102,10 +104,11 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
       user?.id &&
         getCachedValue<{ orgList: Organization[]; machineList: Machine[]; userList: User[] }>(cacheKey)
     );
+    const reqGen = ++fetchGenRef.current;
     const controller = new AbortController();
     fetchClientsPageBundle(controller.signal)
       .then((bundle) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || reqGen !== fetchGenRef.current) return;
         hasLoadedRef.current = true;
         setCachedValue(cacheKey, bundle);
         setOrganizations(bundle.orgList);
@@ -114,14 +117,14 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
         setLoadError(null);
       })
       .catch((err: any) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (err?.name === 'AbortError' || controller.signal.aborted || reqGen !== fetchGenRef.current) return;
         console.error('Failed to load clients data:', err);
         if (!hasLoadedRef.current) {
           setLoadError(err?.message || 'Unable to load client organizations. Please try again.');
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setIsLoading(false);
+        if (!controller.signal.aborted && reqGen === fetchGenRef.current) setIsLoading(false);
       });
     return () => controller.abort();
   }, [cacheKey, user?.id]);

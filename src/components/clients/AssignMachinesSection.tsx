@@ -153,9 +153,10 @@ export const AssignMachinesSection: React.FC<AssignMachinesSectionProps> = ({
                     <input
                       type="date"
                       value={row.lease_start_date}
-                      min={todayStr}
+                      min={isOptional && !row.machine_id ? undefined : todayStr}
+                      disabled={isOptional && !row.machine_id}
                       onChange={(e) => onRowChange(index, 'lease_start_date', e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-border-strong bg-surface-card text-xs text-foreground focus:outline-none focus:border-foreground"
+                      className="w-full px-3 py-2 rounded-lg border border-border-strong bg-surface-card text-xs text-foreground focus:outline-none focus:border-foreground disabled:opacity-50 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>
@@ -168,9 +169,10 @@ export const AssignMachinesSection: React.FC<AssignMachinesSectionProps> = ({
                     <input
                       type="date"
                       value={row.lease_end_date}
-                      min={row.lease_start_date || todayStr}
+                      min={isOptional && !row.machine_id ? undefined : (row.lease_start_date || todayStr)}
+                      disabled={isOptional && !row.machine_id}
                       onChange={(e) => onRowChange(index, 'lease_end_date', e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-border-strong bg-surface-card text-xs text-foreground focus:outline-none focus:border-foreground"
+                      className="w-full px-3 py-2 rounded-lg border border-border-strong bg-surface-card text-xs text-foreground focus:outline-none focus:border-foreground disabled:opacity-50 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>

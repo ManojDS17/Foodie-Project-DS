@@ -546,10 +546,9 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
 
+        cols = [desc[0] for desc in cur.description]
         if should_revoke_tokens:
             revoke_all_user_sessions(cur, str(valid_user_id))
-
-        cols = [desc[0] for desc in cur.description]
         d = dict(zip(cols, row))
         d["id"] = str(d["id"])
         if d.get("organization_id"):
