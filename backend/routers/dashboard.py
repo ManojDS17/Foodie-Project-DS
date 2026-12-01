@@ -8,10 +8,8 @@ from ..auth import get_current_user
 from ..database import get_db_cursor, get_telemetry_cursor, has_separate_telemetry_db
 from ..services.dashboard_queries import (
     fetch_attention_machines,
-    fetch_client_overview,
+    fetch_dashboard_primary_summary,
     fetch_fleet_machine_counts,
-    fetch_open_alerts_summary,
-    fetch_upcoming_maintenance,
 )
 from ..services.telemetry_service import (
     build_live_dashboard_overlays,
@@ -128,15 +126,14 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
         use_live_tables = any(tables) and not telemetry_unavailable
 
         with get_db_cursor() as cur:
-            total_clients, clients_this_month, recent_client_rows = fetch_client_overview(
-                cur, is_client=is_client
-            )
-            open_alerts, alert_clients = fetch_open_alerts_summary(
-                cur,
-                is_client=is_client,
-                client_org_id=client_org_id,
-            )
-            maintenance_rows = fetch_upcoming_maintenance(
+            (
+                total_clients,
+                clients_this_month,
+                recent_client_rows,
+                open_alerts,
+                alert_clients,
+                maintenance_rows,
+            ) = fetch_dashboard_primary_summary(
                 cur,
                 user_role=user_role,
                 user_id=user_id,
@@ -273,8 +270,19 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
         with get_db_cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;")
             try:
-                total_clients, clients_this_month, recent_client_rows = fetch_client_overview(
-                    cur, is_client=is_client
+                (
+                    total_clients,
+                    clients_this_month,
+                    recent_client_rows,
+                    open_alerts,
+                    alert_clients,
+                    maintenance_rows,
+                ) = fetch_dashboard_primary_summary(
+                    cur,
+                    user_role=user_role,
+                    user_id=user_id,
+                    is_client=is_client,
+                    client_org_id=client_org_id,
                 )
                 tables = has_live_telemetry_tables(cur)
                 use_live_tables = any(tables)
@@ -342,22 +350,9 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
                     )
                     fault_alerts, fault_clients = 0, 0
 
-                open_alerts, alert_clients = fetch_open_alerts_summary(
-                    cur,
-                    is_client=is_client,
-                    client_org_id=client_org_id,
-                )
                 if use_live_tables and open_alerts == 0 and fault_alerts > 0:
                     open_alerts = fault_alerts
                     alert_clients = 1 if is_client else fault_clients
-
-                maintenance_rows = fetch_upcoming_maintenance(
-                    cur,
-                    user_role=user_role,
-                    user_id=user_id,
-                    is_client=is_client,
-                    client_org_id=client_org_id,
-                )
 
                 return DashboardStatsResponse(
                     total_clients=total_clients,
@@ -383,8 +378,19 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
     except (HTTPException, psycopg2.Error, OSError) as exc:
         logger.warning("Optional telemetry failed in unified dashboard mode; retrying primary fallback: %s", exc)
         with get_db_cursor() as fallback_cur:
-            total_clients, clients_this_month, recent_client_rows = fetch_client_overview(
-                fallback_cur, is_client=is_client
+            (
+                total_clients,
+                clients_this_month,
+                recent_client_rows,
+                open_alerts,
+                alert_clients,
+                maintenance_rows,
+            ) = fetch_dashboard_primary_summary(
+                fallback_cur,
+                user_role=user_role,
+                user_id=user_id,
+                is_client=is_client,
+                client_org_id=client_org_id,
             )
             (
                 total_machines,
@@ -399,18 +405,6 @@ def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
                     energy_history_rows,
                 ),
             ) = _fetch_fallback_dashboard_bundle(
-                fallback_cur,
-                user_role=user_role,
-                user_id=user_id,
-                is_client=is_client,
-                client_org_id=client_org_id,
-            )
-            open_alerts, alert_clients = fetch_open_alerts_summary(
-                fallback_cur,
-                is_client=is_client,
-                client_org_id=client_org_id,
-            )
-            maintenance_rows = fetch_upcoming_maintenance(
                 fallback_cur,
                 user_role=user_role,
                 user_id=user_id,

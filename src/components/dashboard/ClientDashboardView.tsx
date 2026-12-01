@@ -18,6 +18,7 @@ import { OperationalStatusBadge } from '../machines/MachineStatusBadges';
 import { RowActionMenu } from '../common/RowActionMenu';
 import { useAuth, useSilentRefresh } from '../../hooks';
 import { dashboardApi, machinesApi, formatMachineLocation } from '../../services/api';
+import { getCachedValue, setCachedValue } from '../../utils/clientCache';
 import type { Machine, DashboardStats } from '../../types';
 
 const sortDashboardMachines = (machineList: Machine[]): Machine[] =>
@@ -41,22 +42,43 @@ export const ClientDashboardView: React.FC = () => {
   const { user } = useAuth();
   const isOperator = user?.role === 'OPERATOR';
 
-  // State
-  const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(null);
-  const [machines, setMachines] = useState<Machine[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const cacheKey = `client-dashboard:${user?.id || ''}`;
+  const initialCachedBundle = user?.id
+    ? getCachedValue<{ stats: DashboardStats; machineList: Machine[] }>(cacheKey)
+    : undefined;
+
+  const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(
+    () => initialCachedBundle?.stats ?? null
+  );
+  const [machines, setMachines] = useState<Machine[]>(
+    () => initialCachedBundle?.machineList ?? []
+  );
+  const [isLoading, setIsLoading] = useState(() => !initialCachedBundle);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedMachine, setSelectedMachine] = useState<Machine | null>(null);
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
-  const hasLoadedRef = useRef(false);
+  const hasLoadedRef = useRef(Boolean(initialCachedBundle));
+  const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
+
+  if (cacheKey !== prevCacheKey) {
+    setPrevCacheKey(cacheKey);
+    const nextCached = user?.id
+      ? getCachedValue<{ stats: DashboardStats; machineList: Machine[] }>(cacheKey)
+      : undefined;
+    setDashboardStats(nextCached?.stats ?? null);
+    setMachines(nextCached?.machineList ?? []);
+    setIsLoading(!nextCached);
+    setLoadError(null);
+  }
 
   const loadDashboard = useCallback(async (signal?: AbortSignal, silent = false): Promise<boolean> => {
     try {
-      const { stats, machineList } = await fetchClientDashboardBundle(signal);
+      const bundle = await fetchClientDashboardBundle(signal);
       if (signal?.aborted) return false;
       hasLoadedRef.current = true;
-      setDashboardStats(stats);
-      setMachines(machineList);
+      setCachedValue(cacheKey, bundle);
+      setDashboardStats(bundle.stats);
+      setMachines(bundle.machineList);
       setLoadError(null);
       return true;
     } catch (err: any) {
@@ -71,28 +93,34 @@ export const ClientDashboardView: React.FC = () => {
         setIsLoading(false);
       }
     }
-  }, []);
+  }, [cacheKey]);
 
   useEffect(() => {
+    hasLoadedRef.current = Boolean(
+      user?.id && getCachedValue<{ stats: DashboardStats; machineList: Machine[] }>(cacheKey)
+    );
     const controller = new AbortController();
     fetchClientDashboardBundle(controller.signal)
-      .then(({ stats, machineList }) => {
+      .then((bundle) => {
         if (controller.signal.aborted) return;
         hasLoadedRef.current = true;
-        setDashboardStats(stats);
-        setMachines(machineList);
+        setCachedValue(cacheKey, bundle);
+        setDashboardStats(bundle.stats);
+        setMachines(bundle.machineList);
         setLoadError(null);
       })
       .catch((err: any) => {
         if (err?.name === 'AbortError' || controller.signal.aborted) return;
         console.error('Error fetching client dashboard data:', err);
-        setLoadError(err?.message || 'Unable to load dashboard equipment data. Please try again.');
+        if (!hasLoadedRef.current) {
+          setLoadError(err?.message || 'Unable to load dashboard equipment data. Please try again.');
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setIsLoading(false);
       });
     return () => controller.abort();
-  }, []);
+  }, [cacheKey, user?.id]);
 
   useSilentRefresh((signal) => loadDashboard(signal, true), {
     intervalMs: 12000,

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import type { User } from '../types';
 import { authApi, clearLegacyAuthStorage } from '../services/api';
 import { AuthContext } from '../hooks';
+import { clearClientCache } from '../utils/clientCache';
 
 const isExpiryValid = (expiresAt: string | null | undefined): boolean => {
   if (!expiresAt) return false;
@@ -29,6 +30,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     verifyAbortRef.current?.abort();
     verifyAbortRef.current = null;
     clearLegacyAuthStorage();
+    clearClientCache();
     lastVerifiedAtRef.current = 0;
     userRef.current = null;
     expiresAtRef.current = null;

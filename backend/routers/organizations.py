@@ -11,7 +11,7 @@ from ..database import (
     sync_active_operators_for_machine,
 )
 from ..schemas import OrganizationCreate, OrganizationUpdate, OrganizationResponse, BulkDeleteRequest
-from ..auth import get_current_user, get_password_hash, hash_reset_token
+from ..auth import get_current_user, get_password_hash, hash_reset_token, invalidate_user_auth_cache
 from ..email_service import dispatch_email_in_background, send_client_welcome_email
 
 router = APIRouter(prefix="/api/organizations", tags=["Organizations"], dependencies=[Depends(get_current_user)])
@@ -622,7 +622,10 @@ def update_organization(org_id: str, payload: OrganizationUpdate, current_user: 
             d["deleted_by"] = str(d["deleted_by"])
         if d.get("onboarding_date"):
             d["onboarding_date"] = str(d["onboarding_date"])
-        return OrganizationResponse(**d)
+        org_response = OrganizationResponse(**d)
+
+    invalidate_user_auth_cache(organization_id=org_response.id)
+    return org_response
 
 @router.delete("/{org_id}", status_code=status.HTTP_200_OK)
 def delete_organization(org_id: str, current_user: dict = Depends(get_current_user)):
@@ -671,7 +674,9 @@ def delete_organization(org_id: str, current_user: dict = Depends(get_current_us
                 status = 'Archived'
             WHERE id = %s;
         """, (current_user.get("id"), real_org_id))
-        return {"success": True, "message": "Client organization deleted successfully.", "id": real_org_id}
+
+    invalidate_user_auth_cache(organization_id=real_org_id)
+    return {"success": True, "message": "Client organization deleted successfully.", "id": real_org_id}
 
 @router.post("/bulk-delete", status_code=status.HTTP_200_OK)
 def bulk_delete_organizations(payload: BulkDeleteRequest, current_user: dict = Depends(get_current_user)):
@@ -719,5 +724,8 @@ def bulk_delete_organizations(payload: BulkDeleteRequest, current_user: dict = D
             RETURNING id;
         """, (current_user.get("id"), payload.ids))
         deleted_ids = [str(r[0]) for r in cur.fetchall()]
-        return {"message": f"Successfully deleted {len(deleted_ids)} client(s).", "deleted_ids": deleted_ids}
+
+    for deleted_id in deleted_ids:
+        invalidate_user_auth_cache(organization_id=deleted_id)
+    return {"message": f"Successfully deleted {len(deleted_ids)} client(s).", "deleted_ids": deleted_ids}
 

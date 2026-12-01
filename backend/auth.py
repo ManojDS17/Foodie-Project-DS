@@ -1,5 +1,7 @@
 import hashlib
 import os
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 from dotenv import load_dotenv
@@ -83,6 +85,36 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     return token
 
 
+_USER_CACHE_TTL_SECONDS = 15.0
+_USER_CACHE_MAX_ENTRIES = 2048
+_user_cache: dict[str, Tuple[float, dict]] = {}
+_user_cache_gen = 0
+_user_cache_lock = threading.Lock()
+
+
+def invalidate_user_auth_cache(
+    user_id: Optional[str] = None,
+    organization_id: Optional[str] = None,
+) -> None:
+    """Evict cached user records by user ID, organization ID, or entirely."""
+    global _user_cache_gen
+    with _user_cache_lock:
+        _user_cache_gen += 1
+        if user_id is not None:
+            _user_cache.pop(str(user_id), None)
+        if organization_id is not None:
+            org_str = str(organization_id)
+            stale_keys = [
+                key
+                for key, (_, cached) in _user_cache.items()
+                if str(cached.get("organization_id") or "") == org_str
+            ]
+            for key in stale_keys:
+                _user_cache.pop(key, None)
+        if user_id is None and organization_id is None:
+            _user_cache.clear()
+
+
 def get_current_user(
     request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
@@ -97,6 +129,33 @@ def get_current_user(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload.")
     except jwt.PyJWTError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token.")
+
+    user_id_key = str(user_id)
+    raw_token_version = payload.get("token_version")
+    token_version = int(raw_token_version) if raw_token_version is not None else 1
+    exp_ts = payload.get("exp")
+    bypass_cache = request.url.path == "/api/auth/me"
+
+    if not bypass_cache:
+        with _user_cache_lock:
+            entry = _user_cache.get(user_id_key)
+            if entry is not None:
+                cached_at, cached_user = entry
+                if (time.monotonic() - cached_at) < _USER_CACHE_TTL_SECONDS:
+                    db_token_version = cached_user.get("token_version") or 1
+                    if token_version != db_token_version:
+                        raise HTTPException(
+                            status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Token has been revoked or invalidated. Please sign in again."
+                        )
+                    user_copy = cached_user.copy()
+                    if exp_ts is not None:
+                        user_copy["token_expires_at"] = datetime.fromtimestamp(float(exp_ts), tz=timezone.utc).isoformat()
+                    return user_copy
+                _user_cache.pop(user_id_key, None)
+
+    with _user_cache_lock:
+        read_gen = _user_cache_gen
 
     with get_db_cursor() as cur:
         cur.execute("""
@@ -131,8 +190,6 @@ def get_current_user(
                 )
 
         # Enforce token revocation check
-        raw_token_version = payload.get("token_version")
-        token_version = int(raw_token_version) if raw_token_version is not None else 1
         db_token_version = user_dict.get("token_version") or 1
 
         if token_version != db_token_version:
@@ -141,7 +198,12 @@ def get_current_user(
                 detail="Token has been revoked or invalidated. Please sign in again."
             )
 
-        exp_ts = payload.get("exp")
+        with _user_cache_lock:
+            if read_gen == _user_cache_gen:
+                if len(_user_cache) >= _USER_CACHE_MAX_ENTRIES:
+                    _user_cache.clear()
+                _user_cache[user_id_key] = (time.monotonic(), user_dict.copy())
+
         if exp_ts is not None:
             user_dict["token_expires_at"] = datetime.fromtimestamp(float(exp_ts), tz=timezone.utc).isoformat()
 

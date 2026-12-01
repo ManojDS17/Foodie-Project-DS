@@ -14,6 +14,7 @@ from ..auth import (
     get_current_user,
     get_password_hash,
     hash_reset_token,
+    invalidate_user_auth_cache,
 )
 from ..email_service import send_password_reset_email
 
@@ -251,6 +252,7 @@ def logout(request: Request, response: Response, current_user: dict = Depends(ge
     """Invalidates active session tokens server-side and clears auth cookie."""
     with get_db_cursor(commit=True) as cur:
         cur.execute("UPDATE users SET token_version = token_version + 1 WHERE id = %s;", (current_user["id"],))
+    invalidate_user_auth_cache(user_id=current_user["id"])
     response.delete_cookie(
         key=AUTH_COOKIE_NAME,
         path="/api",
@@ -420,6 +422,7 @@ def reset_password(payload: ResetPasswordRequest, request: Request):
         if cur.fetchone() is None:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired reset token.")
 
+    invalidate_user_auth_cache(user_id=user_id)
     _clear_login_rate_limit(client_ip, email.strip().lower())
 
     return {"success": True, "message": "Password has been updated successfully."}

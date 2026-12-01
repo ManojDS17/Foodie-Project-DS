@@ -20,6 +20,7 @@ import { AddOperatorView } from '../operators/AddOperatorView';
 import { Toast, LoadErrorBanner } from '../common/Toast';
 import { useAuth, useSilentRefresh } from '../../hooks';
 import { dashboardApi } from '../../services/api';
+import { getCachedValue, setCachedValue } from '../../utils/clientCache';
 import type { DashboardStats } from '../../types';
 
 export const OemDashboardView: React.FC = () => {
@@ -32,17 +33,31 @@ export const OemDashboardView: React.FC = () => {
   const [isAddOperatorOpen, setIsAddOperatorOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; type?: 'success' | 'error' | 'info' } | null>(null);
 
-  // Live PostgreSQL & Telemetry Data State
-  const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const cacheKey = `oem-dashboard:${user?.id || ''}`;
+  const initialCachedStats = user?.id ? getCachedValue<DashboardStats>(cacheKey) : undefined;
+
+  const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(
+    () => initialCachedStats ?? null
+  );
+  const [isLoading, setIsLoading] = useState(() => !initialCachedStats);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const hasLoadedRef = useRef(false);
+  const hasLoadedRef = useRef(Boolean(initialCachedStats));
+  const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
+
+  if (cacheKey !== prevCacheKey) {
+    setPrevCacheKey(cacheKey);
+    const nextCached = user?.id ? getCachedValue<DashboardStats>(cacheKey) : undefined;
+    setDashboardStats(nextCached ?? null);
+    setIsLoading(!nextCached);
+    setLoadError(null);
+  }
 
   const loadDashboard = useCallback(async (signal?: AbortSignal, silent = false): Promise<boolean> => {
     try {
       const stats = await dashboardApi.getStats(signal);
       if (signal?.aborted) return false;
       hasLoadedRef.current = true;
+      setCachedValue(cacheKey, stats);
       setDashboardStats(stats);
       setLoadError(null);
       return true;
@@ -58,28 +73,32 @@ export const OemDashboardView: React.FC = () => {
         setIsLoading(false);
       }
     }
-  }, []);
+  }, [cacheKey]);
 
   useEffect(() => {
+    hasLoadedRef.current = Boolean(user?.id && getCachedValue<DashboardStats>(cacheKey));
     const controller = new AbortController();
     dashboardApi
       .getStats(controller.signal)
       .then((stats) => {
         if (controller.signal.aborted) return;
         hasLoadedRef.current = true;
+        setCachedValue(cacheKey, stats);
         setDashboardStats(stats);
         setLoadError(null);
       })
       .catch((err: any) => {
         if (err?.name === 'AbortError' || controller.signal.aborted) return;
         console.error('Error fetching OEM dashboard data:', err);
-        setLoadError(err?.message || 'Unable to load dashboard telemetry. Please try again.');
+        if (!hasLoadedRef.current) {
+          setLoadError(err?.message || 'Unable to load dashboard telemetry. Please try again.');
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setIsLoading(false);
       });
     return () => controller.abort();
-  }, []);
+  }, [cacheKey, user?.id]);
 
   useEffect(() => {
     const handleResetHome = () => {

@@ -7,8 +7,9 @@ import {
   orgsApi,
   usersApi,
 } from '../../services/api';
-import { useSilentRefresh } from '../../hooks';
+import { useAuth, useSilentRefresh } from '../../hooks';
 import { getSavedRowsPerPage } from '../common/pagination';
+import { getCachedValue, invalidateCachedValue, setCachedValue } from '../../utils/clientCache';
 import type { Machine, Organization, User } from '../../types';
 
 const fetchClientsPageBundle = async (signal?: AbortSignal) => {
@@ -26,13 +27,19 @@ export interface UseClientsListOptions {
 }
 
 export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions) {
+  const { user } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedClientIdFromUrl = searchParams.get('select');
 
-  const [organizations, setOrganizations] = useState<Organization[]>([]);
-  const [machines, setMachines] = useState<Machine[]>([]);
-  const [users, setUsers] = useState<User[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const cacheKey = `clients-list:${user?.id || ''}`;
+  const initialCached = user?.id
+    ? getCachedValue<{ orgList: Organization[]; machineList: Machine[]; userList: User[] }>(cacheKey)
+    : undefined;
+
+  const [organizations, setOrganizations] = useState<Organization[]>(() => initialCached?.orgList ?? []);
+  const [machines, setMachines] = useState<Machine[]>(() => initialCached?.machineList ?? []);
+  const [users, setUsers] = useState<User[]>(() => initialCached?.userList ?? []);
+  const [isLoading, setIsLoading] = useState(() => !initialCached);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -51,17 +58,31 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
     selectedClientIdFromUrl
   );
 
-  const hasLoadedRef = useRef(false);
+  const hasLoadedRef = useRef(Boolean(initialCached));
+  const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
+
+  if (cacheKey !== prevCacheKey) {
+    setPrevCacheKey(cacheKey);
+    const nextCached = user?.id
+      ? getCachedValue<{ orgList: Organization[]; machineList: Machine[]; userList: User[] }>(cacheKey)
+      : undefined;
+    setOrganizations(nextCached?.orgList ?? []);
+    setMachines(nextCached?.machineList ?? []);
+    setUsers(nextCached?.userList ?? []);
+    setIsLoading(!nextCached);
+    setLoadError(null);
+  }
 
   const fetchData = useCallback(async (showSpinner = false, signal?: AbortSignal, silent = false): Promise<boolean> => {
     if (showSpinner) setIsLoading(true);
     try {
-      const { orgList, machineList, userList } = await fetchClientsPageBundle(signal);
+      const bundle = await fetchClientsPageBundle(signal);
       if (signal?.aborted) return false;
       hasLoadedRef.current = true;
-      setOrganizations(orgList);
-      setMachines(machineList);
-      setUsers(userList);
+      setCachedValue(cacheKey, bundle);
+      setOrganizations(bundle.orgList);
+      setMachines(bundle.machineList);
+      setUsers(bundle.userList);
       setLoadError(null);
       return true;
     } catch (err: any) {
@@ -74,29 +95,36 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
     } finally {
       if (!signal?.aborted) setIsLoading(false);
     }
-  }, []);
+  }, [cacheKey]);
 
   useEffect(() => {
+    hasLoadedRef.current = Boolean(
+      user?.id &&
+        getCachedValue<{ orgList: Organization[]; machineList: Machine[]; userList: User[] }>(cacheKey)
+    );
     const controller = new AbortController();
     fetchClientsPageBundle(controller.signal)
-      .then(({ orgList, machineList, userList }) => {
+      .then((bundle) => {
         if (controller.signal.aborted) return;
         hasLoadedRef.current = true;
-        setOrganizations(orgList);
-        setMachines(machineList);
-        setUsers(userList);
+        setCachedValue(cacheKey, bundle);
+        setOrganizations(bundle.orgList);
+        setMachines(bundle.machineList);
+        setUsers(bundle.userList);
         setLoadError(null);
       })
       .catch((err: any) => {
         if (err?.name === 'AbortError' || controller.signal.aborted) return;
         console.error('Failed to load clients data:', err);
-        setLoadError(err?.message || 'Unable to load client organizations. Please try again.');
+        if (!hasLoadedRef.current) {
+          setLoadError(err?.message || 'Unable to load client organizations. Please try again.');
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setIsLoading(false);
       });
     return () => controller.abort();
-  }, []);
+  }, [cacheKey, user?.id]);
 
   useSilentRefresh((signal) => fetchData(false, signal, true), {
     intervalMs: 10000,
@@ -283,6 +311,7 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
         console.error('Error updating client status:', err);
       }
     }
+    invalidateCachedValue(cacheKey);
     await fetchData();
     setSelectedIds([]);
     if (failCount > 0) {
@@ -301,7 +330,8 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
   const handleUnassignMachine = async (machineId: string, terminationRemark?: string) => {
     try {
       await machinesApi.unassign(machineId, terminationRemark);
-      await fetchData();
+      invalidateCachedValue(cacheKey);
+    await fetchData();
       onToast({
         message: 'Machine lease successfully terminated and returned to available fleet.',
         type: 'success',
@@ -337,6 +367,7 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
         is_active: nextIsActive,
         status: nextStatus,
       });
+      invalidateCachedValue(cacheKey);
       setOrganizations((prev) =>
         prev.map((o) =>
           o.id === target.id ? { ...o, is_active: nextIsActive, status: nextStatus } : o
@@ -351,7 +382,8 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
         message: `Client ${target.company_name} status updated to ${nextStatus}.`,
         type: 'success',
       });
-      await fetchData();
+      invalidateCachedValue(cacheKey);
+    await fetchData();
     } catch (err: any) {
       onToast({
         message: err?.message || 'Failed to update client status.',

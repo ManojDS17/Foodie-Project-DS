@@ -9,7 +9,7 @@ from ..database import (
     sync_active_machines_for_operator,
 )
 from ..schemas import UserCreate, UserUpdate, UserResponse
-from ..auth import get_password_hash, get_current_user, hash_reset_token
+from ..auth import get_password_hash, get_current_user, hash_reset_token, invalidate_user_auth_cache
 from ..email_service import (
     dispatch_email_in_background,
     send_operator_welcome_email,
@@ -534,6 +534,7 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
         if d.get("deleted_by"):
             d["deleted_by"] = str(d["deleted_by"])
 
+        invalidate_org_id = None
         if payload.is_active is False and d.get("role") == "SITE_ADMIN" and d.get("organization_id"):
             cur.execute("""
                 UPDATE users
@@ -542,9 +543,16 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
                     updated_by = %s
                 WHERE organization_id = %s AND role = 'OPERATOR' AND (is_deleted IS NOT TRUE);
             """, (current_user.get("id"), d["organization_id"]))
+            invalidate_org_id = d["organization_id"]
 
         d["status"] = compute_user_status(d.get("is_active", True), d.get("last_login_at"))
-        return UserResponse(**d)
+        user_response = UserResponse(**d)
+
+    if invalidate_org_id:
+        invalidate_user_auth_cache(organization_id=invalidate_org_id)
+    else:
+        invalidate_user_auth_cache(user_id=valid_user_id)
+    return user_response
 
 @router.delete("/{user_id}")
 def delete_user(user_id: str, current_user: dict = Depends(get_current_user)):
@@ -592,5 +600,7 @@ def delete_user(user_id: str, current_user: dict = Depends(get_current_user)):
             RETURNING id, email, first_name, last_name;
         """, (current_user.get("id"), valid_user_id))
         row = cur.fetchone()
+        deleted_response = {"message": "User removed successfully.", "id": str(row[0]), "email": row[1]}
 
-        return {"message": "User removed successfully.", "id": str(row[0]), "email": row[1]}
+    invalidate_user_auth_cache(user_id=valid_user_id)
+    return deleted_response

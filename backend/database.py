@@ -22,7 +22,7 @@ DB_PASSWORD = os.getenv("DB_PASSWORD", "")
 DB_SSLMODE = os.getenv("DB_SSLMODE", "").strip()
 
 _pool_kwargs = {
-    "minconn": 1,
+    "minconn": 3,
     "maxconn": 30,
     "host": DB_HOST,
     "port": DB_PORT,
