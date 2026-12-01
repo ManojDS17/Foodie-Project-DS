@@ -11,7 +11,13 @@ from ..database import (
     sync_active_operators_for_machine,
 )
 from ..schemas import OrganizationCreate, OrganizationUpdate, OrganizationResponse, BulkDeleteRequest
-from ..auth import get_current_user, get_password_hash, hash_reset_token, invalidate_user_auth_cache
+from ..auth import (
+    get_current_user,
+    get_password_hash,
+    hash_reset_token,
+    invalidate_user_auth_cache,
+    revoke_org_sessions,
+)
 from ..email_service import dispatch_email_in_background, send_client_welcome_email
 
 router = APIRouter(prefix="/api/organizations", tags=["Organizations"], dependencies=[Depends(get_current_user)])
@@ -320,10 +326,10 @@ def create_organization(payload: OrganizationCreate, background_tasks: Backgroun
             cur.execute("""
                 INSERT INTO users (
                     organization_id, email, password_hash, first_name, last_name, role, phone_number, is_active,
-                    reset_token, reset_token_expires_at, created_by
+                    must_change_password, reset_token, reset_token_expires_at, created_by
                 ) VALUES (
                     %s, %s, %s, %s, %s, 'SITE_ADMIN', %s, TRUE,
-                    %s, %s, %s
+                    TRUE, %s, %s, %s
                 );
             """, (
                 new_org_id,
@@ -601,6 +607,7 @@ def update_organization(org_id: str, payload: OrganizationUpdate, current_user: 
                     updated_at = CURRENT_TIMESTAMP
                 WHERE organization_id = %s AND (is_deleted IS NOT TRUE);
             """, (real_org_id,))
+            revoke_org_sessions(cur, real_org_id)
 
         cur.execute(f"""
             UPDATE organizations
@@ -664,6 +671,7 @@ def delete_organization(org_id: str, current_user: dict = Depends(get_current_us
                 token_version = token_version + 1
             WHERE organization_id = %s AND (is_deleted IS NOT TRUE);
         """, (current_user.get("id"), real_org_id))
+        revoke_org_sessions(cur, real_org_id)
 
         cur.execute("""
             UPDATE organizations
@@ -712,6 +720,8 @@ def bulk_delete_organizations(payload: BulkDeleteRequest, current_user: dict = D
                 token_version = token_version + 1
             WHERE organization_id::text = ANY(%s) AND (is_deleted IS NOT TRUE);
         """, (current_user.get("id"), payload.ids))
+        for oid in payload.ids:
+            revoke_org_sessions(cur, oid)
 
         cur.execute("""
             UPDATE organizations

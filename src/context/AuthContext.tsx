@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import type { User } from '../types';
-import { authApi, clearLegacyAuthStorage } from '../services/api';
+import { authApi, clearLegacyAuthStorage, type LoginResponseData } from '../services/api';
 import { AuthContext } from '../hooks';
 import { clearClientCache } from '../utils/clientCache';
 
@@ -8,6 +8,13 @@ const isExpiryValid = (expiresAt: string | null | undefined): boolean => {
   if (!expiresAt) return false;
   const parsed = Date.parse(expiresAt);
   return Number.isFinite(parsed) && parsed > Date.now();
+};
+
+const isOnboardingComplete = (candidate: Partial<User> | null | undefined): boolean => {
+  if (!candidate) return false;
+  if (candidate.must_change_password) return false;
+  if (candidate.two_factor_setup_required && !candidate.two_factor_enabled) return false;
+  return true;
 };
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -53,7 +60,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const me = await authApi.getMe(controller.signal);
         if (controller.signal.aborted || gen !== sessionGenRef.current) return;
         const { expires_at, ...userData } = me;
-        if (!isExpiryValid(expires_at)) {
+        if (!isExpiryValid(expires_at) || !isOnboardingComplete(userData)) {
           clearSessionState();
           return;
         }
@@ -92,7 +99,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .then((me) => {
         if (controller.signal.aborted || gen !== sessionGenRef.current) return;
         const { expires_at, ...userData } = me;
-        if (!isExpiryValid(expires_at)) {
+        if (!isExpiryValid(expires_at) || !isOnboardingComplete(userData)) {
           clearSessionState();
           return;
         }
@@ -152,15 +159,56 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [clearSessionState, verifySession]);
 
-  const login = async (email: string, password: string, rememberMe = true): Promise<boolean> => {
+  const setSession = useCallback(
+    async (newUser: User, newExpiresAt?: string | null) => {
+      const cleanUser: User = {
+        ...newUser,
+        must_change_password: false,
+        two_factor_setup_required: false,
+      };
+      if (!isExpiryValid(newExpiresAt)) {
+        await verifySession();
+        return;
+      }
+      sessionGenRef.current += 1;
+      lastVerifiedAtRef.current = Date.now();
+      try {
+        localStorage.setItem('foodie_auth_sync', String(Date.now()));
+      } catch {
+        // Ignore storage access errors in restricted browser contexts.
+      }
+      setUser(cleanUser);
+      setExpiresAt(newExpiresAt || null);
+      setIsLoading(false);
+    },
+    [verifySession]
+  );
+
+  const login = async (
+    email: string,
+    password: string,
+    trustDeviceToken?: string,
+    rememberMe = true
+  ): Promise<LoginResponseData> => {
     sessionGenRef.current += 1;
     verifyAbortRef.current?.abort();
     verifyAbortRef.current = null;
-    const res = await authApi.login(email, password, rememberMe);
-    if (!isExpiryValid(res.expires_at)) {
+
+    const res = await authApi.login(email, password, trustDeviceToken, rememberMe);
+    if (res.must_change_password || res.requires_2fa || res.requires_2fa_setup) {
+      userRef.current = null;
+      expiresAtRef.current = null;
+      setUser(null);
+      setExpiresAt(null);
+      setIsLoading(false);
+      return res;
+    }
+
+    if (!res.user || !isExpiryValid(res.expires_at)) {
       clearSessionState();
       throw new Error('Authentication session did not return a valid expiration.');
     }
+
     sessionGenRef.current += 1;
     lastVerifiedAtRef.current = Date.now();
     try {
@@ -171,7 +219,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(res.user);
     setExpiresAt(res.expires_at || null);
     setIsLoading(false);
-    return true;
+    return res;
   };
 
   const logout = useCallback(
@@ -183,6 +231,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         sessionStorage.removeItem('foodie_session_expired');
         sessionStorage.removeItem('foodie_expired_email');
         sessionStorage.setItem('foodie_signed_out', 'true');
+        try {
+          localStorage.removeItem('foodie_last_active_time');
+        } catch {}
       }
       authApi.logout();
       try {
@@ -201,7 +252,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const isAuthenticated = Boolean(user && isExpiryValid(expiresAt));
+  const isAuthenticated = Boolean(user && isOnboardingComplete(user) && isExpiryValid(expiresAt));
   const isLoginRoute = typeof window !== 'undefined' && window.location.pathname.includes('/login');
 
   return (
@@ -211,6 +262,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isAuthenticated,
         isLoading,
         login,
+        setSession,
         logout,
         updateUser,
       }}

@@ -6,6 +6,7 @@ import {
   calculateOneYearLeaseEndDate,
   validateLocationInput,
 } from '../../services/api';
+import { getLocalTodayISO } from '../../utils/validators';
 import type { Machine } from '../../types';
 
 export interface EditAssignedMachineModalProps {
@@ -29,10 +30,10 @@ const EditAssignedMachineForm: React.FC<EditAssignedMachineFormProps> = ({
   onClose,
   onSuccess,
 }) => {
+  const origStart = machine.lease_start_date ? machine.lease_start_date.split('T')[0] : '';
+  const todayLocal = getLocalTodayISO();
   const [location, setLocation] = useState(machine.lease_location_label || '');
-  const [leaseStartDate, setLeaseStartDate] = useState(
-    machine.lease_start_date ? machine.lease_start_date.split('T')[0] : ''
-  );
+  const [leaseStartDate, setLeaseStartDate] = useState(origStart);
   const [leaseEndDate, setLeaseEndDate] = useState(
     machine.lease_end_date ? machine.lease_end_date.split('T')[0] : ''
   );
@@ -53,6 +54,10 @@ const EditAssignedMachineForm: React.FC<EditAssignedMachineFormProps> = ({
         setError(locErr);
         return;
       }
+    }
+    if (leaseStartDate && leaseStartDate !== origStart && leaseStartDate < todayLocal) {
+      setError('Lease start date cannot be in the past.');
+      return;
     }
     if (leaseStartDate && leaseEndDate && leaseEndDate < leaseStartDate) {
       setError('Lease end date cannot be earlier than lease start date.');
@@ -166,6 +171,7 @@ const EditAssignedMachineForm: React.FC<EditAssignedMachineFormProps> = ({
                   id="assigned-machine-start-date"
                   type="date"
                   value={leaseStartDate}
+                  min={origStart && origStart < todayLocal ? origStart : todayLocal}
                   onChange={(e) => {
                     const newStart = e.target.value;
                     setLeaseStartDate(newStart);
@@ -189,6 +195,7 @@ const EditAssignedMachineForm: React.FC<EditAssignedMachineFormProps> = ({
                   id="assigned-machine-end-date"
                   type="date"
                   value={leaseEndDate}
+                  min={leaseStartDate || todayLocal}
                   onChange={(e) => {
                     setLeaseEndDate(e.target.value);
                     if (error) setError(null);

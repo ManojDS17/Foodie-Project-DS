@@ -27,6 +27,16 @@ export function useSilentRefresh(
       return;
     }
 
+    try {
+      const lastActiveStr = localStorage.getItem('foodie_last_active_time');
+      if (lastActiveStr) {
+        const lastActive = Number(lastActiveStr);
+        if (!Number.isNaN(lastActive) && Date.now() - lastActive >= 60000) {
+          return;
+        }
+      }
+    } catch {}
+
     const controller = new AbortController();
     activeControllerRef.current = controller;
 

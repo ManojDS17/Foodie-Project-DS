@@ -10,20 +10,34 @@ from typing import Any, Callable, Optional
 from urllib.parse import quote_plus
 from dotenv import load_dotenv
 
+# Multi-tier environment configuration:
+# 1. First priority: Live system environment (standard in production, Docker, ECS, Kubernetes)
+# 2. Second priority: Root directory .env (standard fullstack dev)
+# 3. Third priority: backend/.env subfolder (nested development fallback)
 load_dotenv()
+if not os.getenv("SMTP_USER") or not os.getenv("SMTP_PASSWORD"):
+    backend_env_path = os.path.join(os.path.dirname(__file__), ".env")
+    if os.path.exists(backend_env_path):
+        load_dotenv(backend_env_path)
 
 logger = logging.getLogger("foodie.email")
 
-SMTP_HOST = os.getenv("SMTP_HOST", "smtp-relay.brevo.com")
-SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
-SMTP_USER = os.getenv("SMTP_USER", "")
-SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
-SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", "")
-SMTP_FROM_NAME = os.getenv("SMTP_FROM_NAME", "Foodie Platform")
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
+
+def get_smtp_config() -> dict:
+    """Resolve SMTP and frontend configuration dynamically, supporting cloud environments and local dev."""
+    return {
+        "host": os.getenv("SMTP_HOST", "smtp-relay.brevo.com"),
+        "port": int(os.getenv("SMTP_PORT", "587")),
+        "user": os.getenv("SMTP_USER", "").strip(),
+        "password": os.getenv("SMTP_PASSWORD", "").strip(),
+        "from_email": os.getenv("SMTP_FROM_EMAIL", "").strip(),
+        "from_name": os.getenv("SMTP_FROM_NAME", "Foodie Platform").strip(),
+        "frontend_url": os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/"),
+    }
 
 def is_smtp_configured() -> bool:
-    return bool(SMTP_HOST and SMTP_USER and SMTP_PASSWORD and SMTP_FROM_EMAIL)
+    cfg = get_smtp_config()
+    return bool(cfg["host"] and cfg["user"] and cfg["password"] and cfg["from_email"])
 
 
 def dispatch_email_in_background(
@@ -50,6 +64,7 @@ def dispatch_email_in_background(
         )
 
 def _dispatch_mime_email(to_email: str, subject: str, plain_content: str, html_content: str) -> dict:
+    cfg = get_smtp_config()
     if not is_smtp_configured():
         logger.info("[SMTP Simulation] To: %s | Subject: %s", to_email, subject)
         return {"sent": True, "method": "simulated"}
@@ -57,9 +72,9 @@ def _dispatch_mime_email(to_email: str, subject: str, plain_content: str, html_c
     try:
         msg = MIMEMultipart("alternative")
         msg["Subject"] = Header(subject, "utf-8")
-        msg["From"] = formataddr((str(Header(SMTP_FROM_NAME, "utf-8")), SMTP_FROM_EMAIL))
+        msg["From"] = formataddr((str(Header(cfg["from_name"], "utf-8")), cfg["from_email"]))
         msg["To"] = to_email
-        msg["Reply-To"] = SMTP_FROM_EMAIL
+        msg["Reply-To"] = cfg["from_email"]
         msg["MIME-Version"] = "1.0"
 
         part_plain = MIMEText(plain_content, "plain", "utf-8")
@@ -67,12 +82,12 @@ def _dispatch_mime_email(to_email: str, subject: str, plain_content: str, html_c
         msg.attach(part_plain)
         msg.attach(part_html)
 
-        is_ssl = (SMTP_PORT == 465)
+        is_ssl = (cfg["port"] == 465)
         server_class = smtplib.SMTP_SSL if is_ssl else smtplib.SMTP
-        with server_class(SMTP_HOST, SMTP_PORT, timeout=15) as server:
+        with server_class(cfg["host"], cfg["port"], timeout=15) as server:
             if not is_ssl:
                 server.starttls()
-            server.login(SMTP_USER, SMTP_PASSWORD)
+            server.login(cfg["user"], cfg["password"])
             server.send_message(msg)
 
         logger.info("[Brevo SMTP] Successfully delivered email to %s", to_email)
@@ -82,7 +97,8 @@ def _dispatch_mime_email(to_email: str, subject: str, plain_content: str, html_c
         return {"sent": False, "method": "smtp", "error": str(e)}
 
 def send_password_reset_email(to_email: str, token: str, recipient_name: str = "") -> dict:
-    reset_url = f"{FRONTEND_URL}/login?view=reset&token={token}&email={quote_plus(to_email)}"
+    frontend_url = get_smtp_config()["frontend_url"]
+    reset_url = f"{frontend_url}/login?view=reset&token={token}&email={quote_plus(to_email)}"
     display_name = recipient_name.strip() if recipient_name and recipient_name.strip() else to_email.split('@')[0]
     subject = "Reset your Foodie Dashboard password"
 
@@ -168,24 +184,25 @@ def send_client_welcome_email(
     recipient_name: str = "",
     reset_token: Optional[str] = None
 ) -> dict:
-    login_url = f"{FRONTEND_URL}/login?email={quote_plus(to_email)}"
-    setup_url = f"{FRONTEND_URL}/login?view=reset&token={reset_token}&email={quote_plus(to_email)}" if reset_token else login_url
+    frontend_url = get_smtp_config()["frontend_url"]
+    if reset_token:
+        setup_url = f"{frontend_url}/login?view=reset&token={quote_plus(reset_token)}&email={quote_plus(to_email)}"
+    else:
+        setup_url = f"{frontend_url}/login?first_login=true"
     display_name = recipient_name.strip() if recipient_name and recipient_name.strip() else to_email.split('@')[0]
     subject = f"Welcome to Foodie Platform - Set Up Your Account for {company_name}"
 
     esc_display_name = html.escape(display_name)
     esc_company_name = html.escape(company_name)
-    esc_client_code = html.escape(client_code)
     esc_to_email = html.escape(to_email)
-    esc_login_url = html.escape(login_url)
     esc_setup_url = html.escape(setup_url)
 
     plain_content = f"""Hello {display_name},
 
-Welcome to the Foodie Platform! Your client organization {company_name} has been set up successfully.
+Welcome to the Foodie Platform! Your client organization {company_name} ({client_code}) has been set up successfully.
 
 Your Site Administrator account details:
-  - Portal URL: {FRONTEND_URL}/login
+  - Portal URL: {frontend_url}/login
   - Email: {to_email}
   - Role: Site Administrator
 
@@ -222,7 +239,7 @@ PowerTech Energy Pty Ltd
                 <table border="0" cellpadding="0" cellspacing="0" width="100%" style="background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 10px; margin: 20px 0; padding: 18px 22px;">
                     <tr>
                         <td style="padding: 6px 0; font-size: 13px; color: #6B7280; width: 110px;">Portal:</td>
-                        <td style="padding: 6px 0; font-size: 13px; color: #111827; font-weight: 600;">{esc_login_url}</td>
+                        <td style="padding: 6px 0; font-size: 13px; color: #111827; font-weight: 600;">{esc_setup_url}</td>
                     </tr>
                     <tr>
                         <td style="padding: 6px 0; font-size: 13px; color: #6B7280;">Email:</td>
@@ -274,31 +291,50 @@ def send_operator_welcome_email(
     company_name: str,
     client_code: str,
     recipient_name: str = "",
-    reset_token: Optional[str] = None
+    reset_token: Optional[str] = None,
+    raw_password: Optional[str] = None,
 ) -> dict:
-    login_url = f"{FRONTEND_URL}/login?email={quote_plus(to_email)}"
-    setup_url = f"{FRONTEND_URL}/login?view=reset&token={reset_token}&email={quote_plus(to_email)}" if reset_token else login_url
+    frontend_url = get_smtp_config()["frontend_url"]
+    if not raw_password and reset_token:
+        setup_url = f"{frontend_url}/login?view=reset&token={quote_plus(reset_token)}&email={quote_plus(to_email)}"
+        action_label = "Set Password &amp; Sign In"
+    else:
+        setup_url = f"{frontend_url}/login?first_login=true"
+        action_label = "Sign In to Foodie"
+
     display_name = recipient_name.strip() if recipient_name and recipient_name.strip() else to_email.split('@')[0]
     subject = f"Welcome to Foodie Platform - Set Up Your Operator Account for {company_name}"
 
     esc_display_name = html.escape(display_name)
     esc_company_name = html.escape(company_name)
-    esc_client_code = html.escape(client_code)
     esc_to_email = html.escape(to_email)
-    esc_login_url = html.escape(login_url)
+    esc_raw_password = html.escape(raw_password) if raw_password else ""
     esc_setup_url = html.escape(setup_url)
+
+    if raw_password:
+        plain_password_block = f"  - Password: {raw_password}\n"
+        html_password_row = f"""
+                    <tr>
+                        <td style="padding: 6px 0; font-size: 13px; color: #6B7280;">Password:</td>
+                        <td style="padding: 6px 0; font-size: 13px; color: #E32032; font-weight: 700; font-family: monospace;">{esc_raw_password}</td>
+                    </tr>"""
+        footer_note = "Upon your first sign in, you will be prompted to set your personal permanent password."
+    else:
+        plain_password_block = ""
+        html_password_row = ""
+        footer_note = "For your security, passwords are never sent via email. This one-time setup link is valid for <strong>7 days</strong>."
 
     plain_content = f"""Hello {display_name},
 
-Welcome to the Foodie Platform! You have been registered as a Facility Operator for {company_name}.
+Welcome to the Foodie Platform! You have been registered as a Facility Operator for {company_name} ({client_code}).
 
 Your Operator account details:
-  - Portal URL: {FRONTEND_URL}/login
+  - Portal URL: {frontend_url}/login
   - Email: {to_email}
-  - Role: Facility Operator
+{plain_password_block}  - Role: Facility Operator
   - Assigned Client: {company_name}
 
-Use the one-time setup link below to choose your password and sign in (valid for 7 days):
+Use the setup link below to continue:
 {setup_url}
 
 Foodie Platform
@@ -325,18 +361,18 @@ PowerTech Energy Pty Ltd
                 <h2 style="font-size: 20px; font-weight: 700; color: #111827; margin: 0 0 12px 0;">Welcome to Foodie Platform</h2>
                 <p style="font-size: 14px; color: #4B5563; line-height: 1.6; margin: 0 0 20px 0;">
                     Hello <strong>{esc_display_name}</strong>,<br><br>
-                    You have been onboarded as a <strong>Facility Operator</strong> for <strong>{esc_company_name}</strong>. Use the secure setup link below to choose your password:
+                    You have been onboarded as a <strong>Facility Operator</strong> for <strong>{esc_company_name}</strong>. Use the link below to access your account:
                 </p>
 
                 <table border="0" cellpadding="0" cellspacing="0" width="100%" style="background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 10px; margin: 20px 0; padding: 18px 22px;">
                     <tr>
                         <td style="padding: 6px 0; font-size: 13px; color: #6B7280; width: 110px;">Portal:</td>
-                        <td style="padding: 6px 0; font-size: 13px; color: #111827; font-weight: 600;">{esc_login_url}</td>
+                        <td style="padding: 6px 0; font-size: 13px; color: #111827; font-weight: 600;">{esc_setup_url}</td>
                     </tr>
                     <tr>
                         <td style="padding: 6px 0; font-size: 13px; color: #6B7280;">Email:</td>
                         <td style="padding: 6px 0; font-size: 13px; color: #111827; font-weight: 600; font-family: monospace;">{esc_to_email}</td>
-                    </tr>
+                    </tr>{html_password_row}
                     <tr>
                         <td style="padding: 6px 0; font-size: 13px; color: #6B7280;">Role:</td>
                         <td style="padding: 6px 0; font-size: 13px; color: #111827; font-weight: 600;">Facility Operator</td>
@@ -351,14 +387,14 @@ PowerTech Energy Pty Ltd
                     <tr>
                         <td align="center" style="border-radius: 8px; background-color: #E32032;">
                             <a href="{esc_setup_url}" target="_blank" style="font-size: 14px; font-weight: 700; color: #FFFFFF; text-decoration: none; padding: 13px 30px; border-radius: 8px; display: inline-block; background-color: #E32032;">
-                                Set Password &amp; Sign In
+                                {action_label}
                             </a>
                         </td>
                     </tr>
                 </table>
 
                 <p style="font-size: 12px; color: #6B7280; line-height: 1.5; margin: 16px 0 0 0;">
-                    For your security, passwords are never sent via email. This one-time setup link is valid for <strong>7 days</strong>.
+                    {footer_note}
                 </p>
                 <hr style="border: 0; border-top: 1px solid #E5E7EB; margin: 24px 0 18px 0;">
                 <p style="font-size: 11px; color: #9CA3AF; line-height: 1.4; margin: 0;">

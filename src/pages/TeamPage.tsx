@@ -130,8 +130,8 @@ export const TeamPage: React.FC = () => {
     if (!removingUser) return;
     try {
       setIsDeletingUser(true);
-      await usersApi.update(removingUser.id, { is_active: false });
-      setToast({ message: 'User marked as inactive.', type: 'success' });
+      await usersApi.delete(removingUser.id);
+      setToast({ message: 'User removed from team.', type: 'success' });
       setRemovingUser(null);
       fetchUsers(true);
     } catch (err: any) {

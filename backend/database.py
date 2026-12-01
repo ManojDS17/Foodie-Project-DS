@@ -271,6 +271,9 @@ def run_schema_migrations(cur, *, apply_destructive_cleanup: bool = False):
             updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
         );
         ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INT NOT NULL DEFAULT 1;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_enabled BOOLEAN DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_setup_required BOOLEAN DEFAULT FALSE;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token VARCHAR(255);
         ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token_expires_at TIMESTAMP WITH TIME ZONE;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;
@@ -389,6 +392,86 @@ def run_schema_migrations(cur, *, apply_destructive_cleanup: bool = False):
         ALTER TABLE machine_assign_to_operators ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL;
     """)
 
+    # 7. Settings schema migrations
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+            session_timeout_minutes INT DEFAULT NULL,
+            fallback_session_timeout_minutes INT DEFAULT NULL,
+            created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+            updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+            deleted_by UUID REFERENCES users(id) ON DELETE SET NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            deleted_at TIMESTAMP WITH TIME ZONE DEFAULT NULL,
+            is_deleted BOOLEAN DEFAULT FALSE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_settings_unique_scope
+        ON settings ((COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid)))
+        WHERE (is_deleted IS NOT TRUE);
+
+        INSERT INTO settings (organization_id, session_timeout_minutes, fallback_session_timeout_minutes)
+        SELECT NULL, NULL, NULL
+        WHERE NOT EXISTS (
+            SELECT 1 FROM settings WHERE organization_id IS NULL AND is_deleted IS NOT TRUE
+        );
+    """)
+
+    # 8. Two-Factor Authentication, Sessions, Rate Limits & Login Audit Logs
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_two_factor (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE UNIQUE,
+            secret_key VARCHAR(255) NOT NULL,
+            is_enabled BOOLEAN DEFAULT FALSE,
+            enabled_at TIMESTAMP WITH TIME ZONE DEFAULT NULL,
+            last_verified_at TIMESTAMP WITH TIME ZONE DEFAULT NULL,
+            last_verified_counter BIGINT DEFAULT NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        );
+        ALTER TABLE user_two_factor ADD COLUMN IF NOT EXISTS last_verified_counter BIGINT DEFAULT NULL;
+        CREATE INDEX IF NOT EXISTS idx_utf_user_id ON user_two_factor(user_id);
+
+        CREATE TABLE IF NOT EXISTS login_audit_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            email VARCHAR(255) NOT NULL,
+            role VARCHAR(50) NOT NULL,
+            organization_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
+            invited_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+            invited_by_org_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
+            is_first_login BOOLEAN DEFAULT FALSE,
+            ip_address VARCHAR(100),
+            user_agent TEXT,
+            login_timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_lal_user_id ON login_audit_logs(user_id);
+        CREATE INDEX IF NOT EXISTS idx_lal_login_timestamp ON login_audit_logs(login_timestamp);
+
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_version INT NOT NULL DEFAULT 1,
+            last_activity_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            is_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+            ip_address VARCHAR(100),
+            user_agent TEXT,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_us_user_id ON user_sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_us_lookup ON user_sessions(id, is_revoked);
+
+        CREATE TABLE IF NOT EXISTS rate_limit_events (
+            id BIGSERIAL PRIMARY KEY,
+            rate_key VARCHAR(255) NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_rle_key_created ON rate_limit_events(rate_key, created_at);
+    """)
+
     if apply_destructive_cleanup:
         cur.execute("""
             ALTER TABLE users DROP COLUMN IF EXISTS assigned_site_id;
@@ -409,10 +492,18 @@ _REQUIRED_TABLES = (
     "machines",
     "machine_leases",
     "machine_assign_to_operators",
+    "settings",
+    "user_two_factor",
+    "login_audit_logs",
+    "user_sessions",
+    "rate_limit_events",
 )
 
 _REQUIRED_COLUMNS = (
     ("users", "token_version"),
+    ("users", "must_change_password"),
+    ("users", "two_factor_enabled"),
+    ("users", "two_factor_setup_required"),
     ("users", "reset_token"),
     ("users", "reset_token_expires_at"),
     ("users", "is_deleted"),
@@ -469,7 +560,6 @@ def verify_schema_compatibility(cur) -> None:
             raise RuntimeError(
                 f"Required column '{table_name}.{col_name}' is missing. Run: python -m backend.migrate"
             )
-
 
 def init_db():
     """Verify database connection and schema compatibility on startup without running DDL or demo seeding."""

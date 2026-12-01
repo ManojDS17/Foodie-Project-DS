@@ -1,5 +1,6 @@
 from typing import Optional, List
 from datetime import datetime
+from urllib.parse import urlparse
 import re
 import uuid
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -117,6 +118,7 @@ class LoginRequest(BaseModel):
     email: str
     password: str
     remember_me: bool = True
+    trust_device_token: Optional[str] = None
 
     @field_validator('email')
     @classmethod
@@ -138,6 +140,9 @@ class UserResponse(BaseModel):
     status: Optional[str] = None
     company_name: Optional[str] = None
     client_code: Optional[str] = None
+    must_change_password: Optional[bool] = False
+    two_factor_enabled: Optional[bool] = False
+    two_factor_setup_required: Optional[bool] = False
     last_login_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -147,8 +152,43 @@ class UserResponse(BaseModel):
     created_by_name: Optional[str] = None
 
 class LoginResponse(BaseModel):
-    token: str
-    user: UserResponse
+    token: Optional[str] = None
+    user: Optional[UserResponse] = None
+    expires_at: Optional[str] = None
+    must_change_password: bool = False
+    requires_2fa: bool = False
+    requires_2fa_setup: bool = False
+    temp_token: Optional[str] = None
+    device_trust_token: Optional[str] = None
+
+class SetInitialPasswordRequest(BaseModel):
+    new_password: str
+    confirm_password: str
+
+    @field_validator('new_password')
+    @classmethod
+    def validate_new_pwd(cls, v: str) -> str:
+        clean = validate_password_complexity(v, "Password")
+        if not clean:
+            raise ValueError('Password must be at least 12 characters long.')
+        return clean
+
+    @field_validator('confirm_password')
+    @classmethod
+    def validate_confirm_pwd(cls, v: str) -> str:
+        return v.strip()
+
+class TwoFactorSetupResponse(BaseModel):
+    secret_key: str
+    qr_code: str
+
+class TwoFactorVerifySetupRequest(BaseModel):
+    code: str
+
+class TwoFactorLoginVerifyRequest(BaseModel):
+    temp_token: str
+    code: str
+    trust_device: Optional[bool] = False
 
 class ForgotPasswordRequest(BaseModel):
     email: str
@@ -288,6 +328,37 @@ class MachineAssignmentItem(BaseModel):
             raise ValueError(f"Lease end date ({self.lease_end_date}) cannot be earlier than lease start date ({self.lease_start_date}).")
         return self
 
+def validate_website_url(v: Optional[str]) -> Optional[str]:
+    if not v or not v.strip():
+        return None
+    clean = v.strip()
+    if len(clean) > 200:
+        raise ValueError('Website URL cannot exceed 200 characters.')
+    if re.search(r'\s', clean):
+        raise ValueError('Website URL cannot contain spaces.')
+    if '://' in clean and not re.match(r'^https?://', clean, re.IGNORECASE):
+        raise ValueError('Website URL must start with http:// or https://.')
+    candidate = clean if re.match(r'^https?://', clean, re.IGNORECASE) else f'https://{clean}'
+    parsed = urlparse(candidate)
+    host = parsed.hostname or ''
+    if parsed.scheme not in ('http', 'https') or not host or '.' not in host or host.startswith('.') or host.endswith('.') or '..' in host:
+        raise ValueError('Please enter a valid website URL (e.g. https://example.com).')
+    parts = host.split('.')
+    tld = parts[-1]
+    if not re.match(r'^(?:[a-zA-Z]{2,24}|xn--[a-zA-Z0-9]{2,})$', tld):
+        raise ValueError('Please enter a valid website domain (e.g. https://example.com).')
+    if not all(re.match(r'^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$', p) for p in parts):
+        raise ValueError('Please enter a valid website URL (e.g. https://example.com).')
+    return clean
+
+def validate_street_address(v: Optional[str], field_label: str) -> Optional[str]:
+    if not v or not v.strip():
+        return None
+    clean = v.strip()
+    if len(clean) > 250:
+        raise ValueError(f'{field_label} cannot exceed 250 characters.')
+    return clean
+
 class OrganizationCreate(BaseModel):
     client_code: str
     company_name: str
@@ -333,6 +404,21 @@ class OrganizationCreate(BaseModel):
     @classmethod
     def check_phone_org(cls, v: Optional[str]) -> Optional[str]:
         return validate_phone_number(v)
+
+    @field_validator('website')
+    @classmethod
+    def check_website_org(cls, v: Optional[str]) -> Optional[str]:
+        return validate_website_url(v)
+
+    @field_validator('billing_address')
+    @classmethod
+    def check_billing_address_org(cls, v: Optional[str]) -> Optional[str]:
+        return validate_street_address(v, 'Billing address')
+
+    @field_validator('shipping_address')
+    @classmethod
+    def check_shipping_address_org(cls, v: Optional[str]) -> Optional[str]:
+        return validate_street_address(v, 'Shipping address')
 
     @field_validator('password')
     @classmethod
@@ -402,10 +488,32 @@ class OrganizationUpdate(BaseModel):
             raise ValueError('Point of contact name cannot exceed 50 characters.')
         return clean
 
+    @field_validator('email')
+    @classmethod
+    def check_email_update(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            return validate_email_address(v)
+        return v
+
     @field_validator('phone_number')
     @classmethod
     def check_phone_org(cls, v: Optional[str]) -> Optional[str]:
         return validate_phone_number(v)
+
+    @field_validator('website')
+    @classmethod
+    def check_website_update(cls, v: Optional[str]) -> Optional[str]:
+        return validate_website_url(v)
+
+    @field_validator('billing_address')
+    @classmethod
+    def check_billing_address_update(cls, v: Optional[str]) -> Optional[str]:
+        return validate_street_address(v, 'Billing address')
+
+    @field_validator('shipping_address')
+    @classmethod
+    def check_shipping_address_update(cls, v: Optional[str]) -> Optional[str]:
+        return validate_street_address(v, 'Shipping address')
 
     @field_validator('onboarding_date')
     @classmethod
@@ -748,4 +856,36 @@ class MachineResponse(BaseModel):
     created_by_name: Optional[str] = None
     total_machines: Optional[int] = 0
     telemetry: Optional[dict] = None
+
+# --------------------------------------------------------------------------
+# Settings Schemas
+# --------------------------------------------------------------------------
+
+class SettingsUpdate(BaseModel):
+    session_timeout_minutes: Optional[int] = None
+    fallback_session_timeout_minutes: Optional[int] = None
+
+    @field_validator('session_timeout_minutes', 'fallback_session_timeout_minutes', mode='before')
+    @classmethod
+    def validate_minutes(cls, v: object) -> Optional[int]:
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise ValueError('Session timeout must be a positive integer in minutes (minimum 1 minute).')
+        if v > 1440:
+            raise ValueError('Session timeout cannot exceed 1440 minutes (24 hours).')
+        return v
+
+class SettingsResponse(BaseModel):
+    id: Optional[str] = None
+    organization_id: Optional[str] = None
+    session_timeout_minutes: Optional[int] = None
+    fallback_session_timeout_minutes: Optional[int] = None
+    effective_timeout_minutes: int
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+class EffectiveTimeoutResponse(BaseModel):
+    effective_timeout_minutes: int
+
 

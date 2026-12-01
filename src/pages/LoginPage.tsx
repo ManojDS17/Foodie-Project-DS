@@ -7,9 +7,13 @@ import { ForgotPasswordForm } from '../components/auth/ForgotPasswordForm';
 import { LoginForm } from '../components/auth/LoginForm';
 import { ResetPasswordForm } from '../components/auth/ResetPasswordForm';
 import { SignedOutView } from '../components/auth/SignedOutView';
+import { SetInitialPasswordView } from '../components/auth/SetInitialPasswordView';
+import { SetupTwoFactorView } from '../components/auth/SetupTwoFactorView';
+import { EnterTwoFactorCodeView } from '../components/auth/EnterTwoFactorCodeView';
 import { BRAND_ASSETS, BRAND_COPY } from '../config/brandConfig';
 import { useAuth } from '../hooks';
 import { authApi, isValidEmail, validatePasswordPolicy } from '../services/api';
+import type { User } from '../types';
 
 type AuthView =
   | 'SIGN_IN'
@@ -18,23 +22,27 @@ type AuthView =
   | 'SET_NEW_PASSWORD'
   | 'PASSWORD_UPDATED'
   | 'SIGNED_OUT'
-  | 'SESSION_EXPIRED';
+  | 'SESSION_EXPIRED'
+  | 'SET_INITIAL_PASSWORD'
+  | 'SETUP_2FA'
+  | 'ENTER_2FA_CODE';
 
 export const LoginPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { login } = useAuth();
+  const { login, setSession } = useAuth();
   const searchKey = searchParams.toString();
   const [prevSearchKey, setPrevSearchKey] = useState(searchKey);
 
   const deriveInitialView = (params: URLSearchParams): AuthView => {
     const urlView = params.get('view');
+    const isFirstTime = params.get('first_login') === 'true' || params.get('invite') === 'true';
     const isSessionExpired = sessionStorage.getItem('foodie_session_expired') === 'true';
     const isSignedOut = sessionStorage.getItem('foodie_signed_out') === 'true';
     if (params.get('token')) return 'SET_NEW_PASSWORD';
     if (urlView === 'expired' || isSessionExpired) return 'SESSION_EXPIRED';
     if (urlView === 'signed_out' || isSignedOut) return 'SIGNED_OUT';
-    if (urlView === 'forgot') return 'FORGOT_PASSWORD';
+    if (urlView === 'forgot' && !isFirstTime) return 'FORGOT_PASSWORD';
     return 'SIGN_IN';
   };
 
@@ -48,6 +56,9 @@ export const LoginPage: React.FC = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authExpiresAt, setAuthExpiresAt] = useState<string | null>(null);
+  const [temp2FAToken, setTemp2FAToken] = useState<string>('');
   const [resetToken, setResetToken] = useState<string>(() => searchParams.get('token') || '');
   const [isVerifyingToken, setIsVerifyingToken] = useState(() => Boolean(searchParams.get('token')));
   const [isTokenValid, setIsTokenValid] = useState<boolean | null>(null);
@@ -133,7 +144,28 @@ export const LoginPage: React.FC = () => {
 
     setIsLoading(true);
     try {
-      await login(email.trim(), password, keepSignedIn);
+      const deviceTrustToken = localStorage.getItem('foodie:device_trust_token') || undefined;
+      const res = await login(email.trim(), password, deviceTrustToken, keepSignedIn);
+      if (res.must_change_password) {
+        if (res.user) setAuthUser(res.user);
+        setAuthExpiresAt(res.expires_at || null);
+        setView('SET_INITIAL_PASSWORD');
+        return;
+      }
+      if (res.requires_2fa_setup) {
+        if (res.user) setAuthUser(res.user);
+        setAuthExpiresAt(res.expires_at || null);
+        setView('SETUP_2FA');
+        return;
+      }
+      if (res.requires_2fa) {
+        if (deviceTrustToken) {
+          localStorage.removeItem('foodie:device_trust_token');
+        }
+        setTemp2FAToken(res.temp_token || '');
+        setView('ENTER_2FA_CODE');
+        return;
+      }
       const redirectPath = sessionStorage.getItem('foodie_redirect_after_login') || '/';
       sessionStorage.removeItem('foodie_redirect_after_login');
       navigate(redirectPath);
@@ -141,6 +173,65 @@ export const LoginPage: React.FC = () => {
       setErrorMessage(
         err.message || 'Email or password is incorrect. Check your details and try again.'
       );
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleSetInitialPassword = async (newPwd: string, confirmPwd: string) => {
+    setIsLoading(true);
+    setErrorMessage(null);
+    try {
+      const res = await authApi.setInitialPassword(newPwd, confirmPwd);
+
+      if (res.requires_2fa) {
+        setTemp2FAToken(res.temp_token || '');
+        setAuthExpiresAt(null);
+        if (authUser) {
+          setAuthUser({ ...authUser, must_change_password: false, two_factor_enabled: true });
+        }
+        setView('ENTER_2FA_CODE');
+        return;
+      }
+
+      if (res.expires_at) {
+        setAuthExpiresAt(res.expires_at);
+      }
+      if (authUser) {
+        setAuthUser({ ...authUser, must_change_password: false, two_factor_setup_required: true });
+      }
+      setView('SETUP_2FA');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handle2FASuccess = async () => {
+    if (authUser) {
+      await setSession(
+        { ...authUser, must_change_password: false, two_factor_enabled: true, two_factor_setup_required: false },
+        authExpiresAt
+      );
+    }
+    const redirectPath = sessionStorage.getItem('foodie_redirect_after_login') || '/';
+    sessionStorage.removeItem('foodie_redirect_after_login');
+    navigate(redirectPath);
+  };
+
+  const handleVerify2FALogin = async (code: string, trustDevice: boolean) => {
+    setIsLoading(true);
+    setErrorMessage(null);
+    try {
+      const res = await authApi.verify2FALogin(temp2FAToken, code, trustDevice);
+      if (res.device_trust_token) {
+        localStorage.setItem('foodie:device_trust_token', res.device_trust_token);
+      }
+      if (res.user) {
+        await setSession(res.user, res.expires_at);
+        const redirectPath = sessionStorage.getItem('foodie_redirect_after_login') || '/';
+        sessionStorage.removeItem('foodie_redirect_after_login');
+        navigate(redirectPath);
+      }
     } finally {
       setIsLoading(false);
     }
@@ -383,16 +474,45 @@ export const LoginPage: React.FC = () => {
               </div>
             </div>
           )}
+
+          {view === 'SET_INITIAL_PASSWORD' && (
+            <SetInitialPasswordView
+              email={email}
+              firstName={authUser?.first_name || 'User'}
+              onSubmit={handleSetInitialPassword}
+              isLoading={isLoading}
+            />
+          )}
+
+          {view === 'SETUP_2FA' && (
+            <SetupTwoFactorView
+              onSuccess={handle2FASuccess}
+            />
+          )}
+
+          {view === 'ENTER_2FA_CODE' && (
+            <EnterTwoFactorCodeView
+              onSubmit={handleVerify2FALogin}
+              onBackToSignIn={() => {
+                setErrorMessage(null);
+                setPassword('');
+                setView('SIGN_IN');
+              }}
+              isLoading={isLoading}
+            />
+          )}
         </div>
 
-        <div className="w-full pt-4 border-t border-surface-hover flex items-center justify-center gap-2.5 flex-shrink-0">
-          <span className="text-xs text-foreground-muted font-medium">by</span>
-          <img
-            src={BRAND_ASSETS.powertechFullLogo}
-            alt="PowerTech Energy"
-            className="h-8 sm:h-9 w-auto object-contain opacity-90"
-          />
-        </div>
+        {!['SET_INITIAL_PASSWORD', 'SETUP_2FA', 'ENTER_2FA_CODE'].includes(view) && (
+          <div className="w-full pt-4 border-t border-surface-hover flex items-center justify-center gap-2.5 flex-shrink-0">
+            <span className="text-xs text-foreground-muted font-medium">by</span>
+            <img
+              src={BRAND_ASSETS.powertechFullLogo}
+              alt="PowerTech Energy"
+              className="h-8 sm:h-9 w-auto object-contain opacity-90"
+            />
+          </div>
+        )}
       </div>
     </div>
   );

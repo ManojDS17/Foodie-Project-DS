@@ -149,6 +149,16 @@ class HandoverP0P1Tests(unittest.TestCase):
         self.client.cookies.clear()
 
     def _auth_headers(self, user_id: str, email: str, role: str, org_id: str | None) -> dict[str, str]:
+        with db.get_db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                INSERT INTO user_sessions (user_id, token_version, expires_at)
+                VALUES (%s, 1, CURRENT_TIMESTAMP + INTERVAL '24 hours')
+                RETURNING id;
+                """,
+                (user_id,),
+            )
+            sid = str(cur.fetchone()[0])
         token = create_access_token(
             {
                 "id": user_id,
@@ -158,6 +168,7 @@ class HandoverP0P1Tests(unittest.TestCase):
                 "last_name": "User",
                 "organization_id": org_id,
                 "token_version": 1,
+                "sid": sid,
             }
         )
         return {"Authorization": f"Bearer {token}"}

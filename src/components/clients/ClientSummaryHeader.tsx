@@ -1,6 +1,7 @@
 import React from 'react';
 import { Bell, Calendar, LayoutGrid, MapPin, Users, Zap } from 'lucide-react';
 import { formatDate, formatLocation, getCompanyInitials } from '../../services/api';
+import { sanitizeWebsiteHref } from '../../utils/validators';
 import type { Organization } from '../../types';
 import { ClientDetailActionMenu } from './ClientDetailActionMenu';
 
@@ -272,9 +273,26 @@ export const ClientSummaryHeader: React.FC<ClientSummaryHeaderProps> = ({
             </div>
             <div>
               <span className="block text-xs text-foreground-muted">Website</span>
-              <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1">
-                {client.website || '—'}
-              </span>
+              {(() => {
+                const safeHref = sanitizeWebsiteHref(client.website);
+                if (safeHref) {
+                  return (
+                    <a
+                      href={safeHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="block text-xs sm:text-sm font-semibold text-foreground hover:text-primary mt-1 transition-colors [overflow-wrap:anywhere]"
+                    >
+                      {client.website}
+                    </a>
+                  );
+                }
+                return (
+                  <span className="block text-xs sm:text-sm font-semibold text-foreground mt-1 [overflow-wrap:anywhere]">
+                    {client.website || '—'}
+                  </span>
+                );
+              })()}
             </div>
             <div>
               <span className="block text-xs text-foreground-muted">Billing address</span>
