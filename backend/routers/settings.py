@@ -1,4 +1,3 @@
-from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, HTTPException, status, Depends
 from ..database import get_db_cursor

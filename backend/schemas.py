@@ -3,7 +3,7 @@ from datetime import datetime
 from urllib.parse import urlparse
 import re
 import uuid
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, field_validator, model_validator
 
 EMAIL_REGEX = r'^[a-zA-Z0-9](?:[a-zA-Z0-9._%+-]*[a-zA-Z0-9])?@[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*\.[a-zA-Z]{2,63}$'
 SITE_CODE_REGEX = r'^[A-Za-z0-9-_]{2,20}$'

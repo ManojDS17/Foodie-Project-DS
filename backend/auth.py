@@ -72,11 +72,6 @@ def get_password_hash(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(12)).decode("utf-8")
 
 
-def hash_token(raw_token: str) -> str:
-    """Return SHA-256 hex digest for reset/invitation tokens stored in PostgreSQL."""
-    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-
-
 def hash_user_agent(user_agent: str) -> str:
     """Return short SHA-256 fingerprint of browser User-Agent for device trust binding."""
     return hashlib.sha256((user_agent or "").strip().encode("utf-8")).hexdigest()[:32]

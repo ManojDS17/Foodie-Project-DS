@@ -15,14 +15,12 @@ from ..schemas import (
 )
 from ..services.lease_service import terminate_machine_lease
 from ..services.machine_service import (
-    SQL_SELECT_MACHINE_JOINED,
     compute_next_machine_code,
     create_machine_record,
     delete_machine_record,
     get_machine_dict_by_identifier,
     list_machine_dicts,
     list_machine_models,
-    row_to_machine_dict,
     update_machine_record,
 )
 from ..services.telemetry_service import enrich_machine_records
