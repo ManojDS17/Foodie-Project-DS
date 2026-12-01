@@ -29,6 +29,11 @@ _pool_kwargs = {
     "dbname": DB_NAME,
     "user": DB_USER,
     "password": DB_PASSWORD,
+    "connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT", "5")),
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
 }
 if DB_SSLMODE:
     _pool_kwargs["sslmode"] = DB_SSLMODE
@@ -96,6 +101,10 @@ def _get_telemetry_pool(timeout: float = 15.0) -> ThreadedConnectionPool:
             "user": t_user,
             "password": t_password,
             "connect_timeout": max(1, min(5, int(timeout))),
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 3,
             "options": "-c default_transaction_read_only=on",
         }
         if t_sslmode:
@@ -124,6 +133,9 @@ def get_db_cursor(commit=False):
     broken = False
     try:
         conn = pool.getconn()
+        if getattr(conn, "closed", 0):
+            pool.putconn(conn, close=True)
+            conn = pool.getconn()
         with conn.cursor() as cur:
             yield cur
             if commit:
