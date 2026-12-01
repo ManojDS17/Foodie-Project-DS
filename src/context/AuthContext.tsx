@@ -249,15 +249,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           localStorage.removeItem('foodie_last_active_time');
         } catch {}
       }
-      Promise.resolve(authApi.logout())
-        .catch(() => {})
-        .finally(() => {
-          try {
-            localStorage.setItem('foodie_auth_sync', JSON.stringify({ type: 'logout', ts: Date.now() }));
-          } catch {
-            // Ignore storage access errors in restricted browser contexts.
-          }
-        });
+      try {
+        localStorage.setItem('foodie_auth_sync', JSON.stringify({ type: 'logout', ts: Date.now() }));
+      } catch {
+        // Ignore storage access errors in restricted browser contexts.
+      }
+      Promise.resolve(authApi.logout()).catch(() => {});
       clearSessionState();
     },
     [clearSessionState]

@@ -62,8 +62,13 @@ const EditAssignedMachineForm: React.FC<EditAssignedMachineFormProps> = ({
       setError('Lease start date cannot be in the past.');
       return;
     }
-    if (leaseStartDate && leaseEndDate && leaseEndDate < leaseStartDate) {
-      setError('Lease end date cannot be earlier than lease start date.');
+    const currentEndMin = leaseStartDate || (origEnd && origEnd < currentToday ? origEnd : currentToday);
+    if (leaseEndDate && leaseEndDate < currentEndMin) {
+      setError(
+        leaseStartDate
+          ? 'Lease end date cannot be earlier than lease start date.'
+          : 'Lease end date cannot be in the past.'
+      );
       return;
     }
 

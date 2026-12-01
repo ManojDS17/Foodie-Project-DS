@@ -291,6 +291,7 @@ export function useMachinesList({ isOem, pauseRefresh = false, onToast }: UseMac
       if (selectedMachine?.id === deletingMachine.id) {
         setSelectedMachine(null);
       }
+      setIsLoading(false);
       onCleared();
       onToast({
         message: 'Machine removed from fleet inventory successfully.',

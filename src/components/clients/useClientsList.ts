@@ -60,7 +60,12 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
 
   const hasLoadedRef = useRef(Boolean(initialCached));
   const fetchGenRef = useRef(0);
+  const cacheKeyRef = useRef(cacheKey);
   const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
+
+  useEffect(() => {
+    cacheKeyRef.current = cacheKey;
+  }, [cacheKey]);
 
   if (cacheKey !== prevCacheKey) {
     setPrevCacheKey(cacheKey);
@@ -75,11 +80,12 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
   }
 
   const fetchData = useCallback(async (showSpinner = false, signal?: AbortSignal, silent = false): Promise<boolean> => {
+    if (cacheKey !== cacheKeyRef.current) return false;
     const reqGen = ++fetchGenRef.current;
     if (showSpinner) setIsLoading(true);
     try {
       const bundle = await fetchClientsPageBundle(signal);
-      if (signal?.aborted || reqGen !== fetchGenRef.current) return false;
+      if (signal?.aborted || cacheKey !== cacheKeyRef.current || reqGen !== fetchGenRef.current) return false;
       hasLoadedRef.current = true;
       setCachedValue(cacheKey, bundle);
       setOrganizations(bundle.orgList);
@@ -88,14 +94,14 @@ export function useClientsList({ pauseRefresh, onToast }: UseClientsListOptions)
       setLoadError(null);
       return true;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted || reqGen !== fetchGenRef.current) return false;
+      if (err?.name === 'AbortError' || signal?.aborted || cacheKey !== cacheKeyRef.current || reqGen !== fetchGenRef.current) return false;
       console.error('Failed to load clients data:', err);
       if (!silent || !hasLoadedRef.current) {
         setLoadError(err?.message || 'Unable to load client organizations. Please try again.');
       }
       return false;
     } finally {
-      if (!signal?.aborted && reqGen === fetchGenRef.current) setIsLoading(false);
+      if (!signal?.aborted && cacheKey === cacheKeyRef.current && reqGen === fetchGenRef.current) setIsLoading(false);
     }
   }, [cacheKey]);
 
