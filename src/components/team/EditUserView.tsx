@@ -103,7 +103,7 @@ export const EditUserView: React.FC<EditUserViewProps> = ({
         first_name: cleanFirst,
         last_name: cleanLast,
         email: cleanEmail,
-        phone_number: cleanPhone || undefined,
+        phone_number: cleanPhone || null,
         is_active: isActive,
       });
       onSuccess(updated);

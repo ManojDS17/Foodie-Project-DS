@@ -33,9 +33,9 @@ export interface Organization {
   contact_poc: string;
   email: string;
   phone_number?: string;
-  website?: string;
+  website?: string | null;
   billing_address?: string;
-  shipping_address?: string;
+  shipping_address?: string | null;
   payment_terms?: string;
   total_machines?: number;
   comms_preference?: string;
@@ -67,9 +67,9 @@ export interface OrganizationCreateData {
   phone_number?: string;
   email?: string;
   password?: string;
-  website?: string;
+  website?: string | null;
   billing_address?: string;
-  shipping_address?: string;
+  shipping_address?: string | null;
   payment_terms?: string;
   comms_preference?: string;
   assigned_machines?: MachineAssignmentItem[];
@@ -83,13 +83,16 @@ export interface User {
   first_name: string;
   last_name: string;
   role: UserRole;
-  phone_number?: string;
+  phone_number?: string | null;
   is_active: boolean;
   status?: 'Active' | 'Pending' | 'Inactive';
   is_deleted?: boolean;
   deleted_at?: string;
   company_name?: string | null;
   client_code?: string | null;
+  must_change_password?: boolean | null;
+  two_factor_enabled?: boolean | null;
+  two_factor_setup_required?: boolean | null;
   last_login_at?: string | null;
   created_by?: string;
   created_by_name?: string | null;
@@ -284,3 +287,23 @@ export interface OperatorMachineAssignmentCreateData {
   end_date?: string;
   location?: string;
 }
+
+export interface AppSettings {
+  id?: string | null;
+  organization_id?: string | null;
+  session_timeout_minutes?: number | null;
+  fallback_session_timeout_minutes?: number | null;
+  effective_timeout_minutes: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface SettingsUpdatePayload {
+  session_timeout_minutes?: number | null;
+  fallback_session_timeout_minutes?: number | null;
+}
+
+export interface EffectiveTimeoutResponse {
+  effective_timeout_minutes: number;
+}
+

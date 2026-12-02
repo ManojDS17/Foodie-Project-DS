@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { useAuth, useSilentRefresh } from '../../hooks';
 import { machinesApi, orgsApi } from '../../services/api';
 import { getSavedRowsPerPage } from '../common/pagination';
+import { getCachedValue, invalidateCachedValue, setCachedValue } from '../../utils/clientCache';
 import type { Machine, Organization } from '../../types';
 
 const fetchMachinesPageBundle = async (isOem: boolean, signal?: AbortSignal) => {
@@ -14,17 +16,24 @@ const fetchMachinesPageBundle = async (isOem: boolean, signal?: AbortSignal) => 
 
 export interface UseMachinesListOptions {
   isOem: boolean;
+  pauseRefresh?: boolean;
   onToast: (toast: { message: string; type?: 'success' | 'error' | 'info' }) => void;
 }
 
-export function useMachinesList({ isOem, onToast }: UseMachinesListOptions) {
+export function useMachinesList({ isOem, pauseRefresh = false, onToast }: UseMachinesListOptions) {
+  const { user } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const urlSearchQuery = searchParams.get('search') || searchParams.get('q') || '';
   const targetMachineParam = searchParams.get('select') || searchParams.get('serial');
 
-  const [machines, setMachines] = useState<Machine[]>([]);
-  const [organizations, setOrganizations] = useState<Organization[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const cacheKey = `machines-list:${user?.id || ''}:${user?.organization_id || ''}:${isOem}`;
+  const initialCached = user?.id
+    ? getCachedValue<{ machineList: Machine[]; orgList: Organization[] }>(cacheKey)
+    : undefined;
+
+  const [machines, setMachines] = useState<Machine[]>(() => initialCached?.machineList ?? []);
+  const [organizations, setOrganizations] = useState<Organization[]>(() => initialCached?.orgList ?? []);
+  const [isLoading, setIsLoading] = useState<boolean>(() => !initialCached);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [prevUrlSearch, setPrevUrlSearch] = useState(urlSearchQuery);
@@ -43,46 +52,80 @@ export function useMachinesList({ isOem, onToast }: UseMachinesListOptions) {
     targetMachineParam
   );
   const [isDeleting, setIsDeleting] = useState(false);
+  const hasLoadedRef = useRef(Boolean(initialCached));
+  const fetchGenRef = useRef(0);
+  const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
+
+  if (cacheKey !== prevCacheKey) {
+    setPrevCacheKey(cacheKey);
+    const nextCached = user?.id
+      ? getCachedValue<{ machineList: Machine[]; orgList: Organization[] }>(cacheKey)
+      : undefined;
+    setMachines(nextCached?.machineList ?? []);
+    setOrganizations(nextCached?.orgList ?? []);
+    setIsLoading(!nextCached);
+    setLoadError(null);
+  }
 
   const fetchData = useCallback(
-    async (showSpinner = false, signal?: AbortSignal) => {
+    async (showSpinner = false, signal?: AbortSignal, silent = false): Promise<boolean> => {
+      const reqGen = ++fetchGenRef.current;
       if (showSpinner) setIsLoading(true);
       try {
-        const { machineList, orgList } = await fetchMachinesPageBundle(isOem, signal);
-        if (signal?.aborted) return;
-        setMachines(machineList);
-        setOrganizations(orgList);
+        const bundle = await fetchMachinesPageBundle(isOem, signal);
+        if (signal?.aborted || reqGen !== fetchGenRef.current) return false;
+        hasLoadedRef.current = true;
+        setCachedValue(cacheKey, bundle);
+        setMachines(bundle.machineList);
+        setOrganizations(bundle.orgList);
         setLoadError(null);
+        return true;
       } catch (err: any) {
-        if (err?.name === 'AbortError' || signal?.aborted) return;
+        if (err?.name === 'AbortError' || signal?.aborted || reqGen !== fetchGenRef.current) return false;
         console.error('Failed to load fleet machines data:', err);
-        setLoadError(err?.message || 'Unable to load fleet machines. Please try again.');
+        if (!silent || !hasLoadedRef.current) {
+          setLoadError(err?.message || 'Unable to load fleet machines. Please try again.');
+        }
+        return false;
       } finally {
-        if (!signal?.aborted) setIsLoading(false);
+        if (!signal?.aborted && reqGen === fetchGenRef.current) setIsLoading(false);
       }
     },
-    [isOem]
+    [cacheKey, isOem]
   );
 
   useEffect(() => {
+    hasLoadedRef.current = Boolean(
+      user?.id && getCachedValue<{ machineList: Machine[]; orgList: Organization[] }>(cacheKey)
+    );
+    const reqGen = ++fetchGenRef.current;
     const controller = new AbortController();
     fetchMachinesPageBundle(isOem, controller.signal)
-      .then(({ machineList, orgList }) => {
-        if (controller.signal.aborted) return;
-        setMachines(machineList);
-        setOrganizations(orgList);
+      .then((bundle) => {
+        if (controller.signal.aborted || reqGen !== fetchGenRef.current) return;
+        hasLoadedRef.current = true;
+        setCachedValue(cacheKey, bundle);
+        setMachines(bundle.machineList);
+        setOrganizations(bundle.orgList);
         setLoadError(null);
       })
       .catch((err: any) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (err?.name === 'AbortError' || controller.signal.aborted || reqGen !== fetchGenRef.current) return;
         console.error('Failed to load fleet machines data:', err);
-        setLoadError(err?.message || 'Unable to load fleet machines. Please try again.');
+        if (!hasLoadedRef.current) {
+          setLoadError(err?.message || 'Unable to load fleet machines. Please try again.');
+        }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setIsLoading(false);
+        if (!controller.signal.aborted && reqGen === fetchGenRef.current) setIsLoading(false);
       });
     return () => controller.abort();
-  }, [isOem]);
+  }, [cacheKey, isOem, user?.id]);
+
+  useSilentRefresh((signal) => fetchData(false, signal, true), {
+    intervalMs: 10000,
+    enabled: !isLoading && !pauseRefresh && !selectedMachine,
+  });
 
   if (urlSearchQuery !== prevUrlSearch) {
     setPrevUrlSearch(urlSearchQuery);
@@ -242,10 +285,13 @@ export function useMachinesList({ isOem, onToast }: UseMachinesListOptions) {
     setIsDeleting(true);
     try {
       await machinesApi.delete(deletingMachine.id);
+      fetchGenRef.current += 1;
+      invalidateCachedValue(cacheKey);
       setMachines((prev) => prev.filter((m) => m.id !== deletingMachine.id));
       if (selectedMachine?.id === deletingMachine.id) {
         setSelectedMachine(null);
       }
+      setIsLoading(false);
       onCleared();
       onToast({
         message: 'Machine removed from fleet inventory successfully.',

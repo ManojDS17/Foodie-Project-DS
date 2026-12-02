@@ -222,7 +222,7 @@ export const MachineOnboardingPage: React.FC = () => {
     setIsSubmitting(true);
     try {
       const selectedModelObj = MACHINE_MODELS.find((m) => m.value === formData.model);
-      const capacity = selectedModelObj ? selectedModelObj.capacity : '100 kg/day';
+      const capacity = selectedModelObj?.capacity || undefined;
 
       const newMachine = await machinesApi.create({
         machine_code: formData.machine_code.trim().toUpperCase(),

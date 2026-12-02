@@ -269,6 +269,7 @@ export const ClientsPage: React.FC = () => {
         <ClientTable
           clients={list.paginatedClients}
           machines={list.machines}
+          isLoading={list.isLoading}
           selectedIds={list.selectedIds}
           isAllPageSelected={list.isAllPageSelected}
           activeMenuId={activeMenuId}

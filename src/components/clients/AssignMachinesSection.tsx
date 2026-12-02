@@ -8,6 +8,7 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { Button } from '../common/ui';
+import { getLocalTodayISO } from '../../utils/validators';
 import type { Machine } from '../../types';
 
 export interface AssignMachineRow {
@@ -40,6 +41,7 @@ export const AssignMachinesSection: React.FC<AssignMachinesSectionProps> = ({
   onAddRow,
   onRemoveRow,
 }) => {
+  const todayStr = getLocalTodayISO();
   return (
     <div className="bg-surface-card rounded-2xl border border-border-default p-4 sm:p-6 shadow-2xs">
       <div className="border-b border-surface-hover pb-4 mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -151,8 +153,10 @@ export const AssignMachinesSection: React.FC<AssignMachinesSectionProps> = ({
                     <input
                       type="date"
                       value={row.lease_start_date}
+                      min={isOptional && !row.machine_id ? undefined : todayStr}
+                      disabled={isOptional && !row.machine_id}
                       onChange={(e) => onRowChange(index, 'lease_start_date', e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-border-strong bg-surface-card text-xs text-foreground focus:outline-none focus:border-foreground"
+                      className="w-full px-3 py-2 rounded-lg border border-border-strong bg-surface-card text-xs text-foreground focus:outline-none focus:border-foreground disabled:opacity-50 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>
@@ -165,8 +169,10 @@ export const AssignMachinesSection: React.FC<AssignMachinesSectionProps> = ({
                     <input
                       type="date"
                       value={row.lease_end_date}
+                      min={isOptional && !row.machine_id ? undefined : (row.lease_start_date || todayStr)}
+                      disabled={isOptional && !row.machine_id}
                       onChange={(e) => onRowChange(index, 'lease_end_date', e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-border-strong bg-surface-card text-xs text-foreground focus:outline-none focus:border-foreground"
+                      className="w-full px-3 py-2 rounded-lg border border-border-strong bg-surface-card text-xs text-foreground focus:outline-none focus:border-foreground disabled:opacity-50 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>

@@ -6,13 +6,15 @@ export interface SilentRefreshOptions {
 }
 
 export function useSilentRefresh(
-  refreshFn: (signal: AbortSignal) => Promise<void> | void,
+  refreshFn: (signal: AbortSignal) => Promise<boolean | void> | boolean | void,
   options: SilentRefreshOptions = {}
 ) {
   const { intervalMs = 12000, enabled = true } = options;
+  const isMountedRef = useRef(true);
   const isRefreshingRef = useRef(false);
   const activeControllerRef = useRef<AbortController | null>(null);
   const savedCallback = useRef(refreshFn);
+  const lastSuccessAtRef = useRef<number>(0);
   const [lastUpdated, setLastUpdated] = useState<Date>(() => new Date());
   const [isRefreshing, setIsRefreshing] = useState(false);
 
@@ -25,14 +27,25 @@ export function useSilentRefresh(
       return;
     }
 
+    try {
+      const lastActiveStr = localStorage.getItem('foodie_last_active_time');
+      if (lastActiveStr) {
+        const lastActive = Number(lastActiveStr);
+        if (!Number.isNaN(lastActive) && Date.now() - lastActive >= 60000) {
+          return;
+        }
+      }
+    } catch {}
+
     const controller = new AbortController();
     activeControllerRef.current = controller;
 
     try {
       isRefreshingRef.current = true;
-      setIsRefreshing(true);
-      await savedCallback.current(controller.signal);
-      if (!controller.signal.aborted) {
+      if (isMountedRef.current) setIsRefreshing(true);
+      const result = await savedCallback.current(controller.signal);
+      if (result !== false && !controller.signal.aborted && isMountedRef.current) {
+        lastSuccessAtRef.current = Date.now();
         setLastUpdated(new Date());
       }
     } catch (err: any) {
@@ -41,7 +54,7 @@ export function useSilentRefresh(
       }
     } finally {
       isRefreshingRef.current = false;
-      setIsRefreshing(false);
+      if (isMountedRef.current) setIsRefreshing(false);
       if (activeControllerRef.current === controller) {
         activeControllerRef.current = null;
       }
@@ -49,16 +62,23 @@ export function useSilentRefresh(
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     if (!enabled) {
       activeControllerRef.current?.abort();
       activeControllerRef.current = null;
-      return;
+      return () => {
+        isMountedRef.current = false;
+      };
     }
 
     const intervalId = window.setInterval(executeRefresh, intervalMs);
 
     const handleVisibilityChange = () => {
-      if (!document.hidden) {
+      if (
+        !document.hidden &&
+        (lastSuccessAtRef.current === 0 ||
+          Date.now() - lastSuccessAtRef.current >= Math.min(intervalMs, 5000))
+      ) {
         executeRefresh();
       }
     };
@@ -66,6 +86,7 @@ export function useSilentRefresh(
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
+      isMountedRef.current = false;
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       activeControllerRef.current?.abort();

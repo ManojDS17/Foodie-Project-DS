@@ -11,7 +11,13 @@ from ..database import (
     sync_active_operators_for_machine,
 )
 from ..schemas import OrganizationCreate, OrganizationUpdate, OrganizationResponse, BulkDeleteRequest
-from ..auth import get_current_user, get_password_hash, hash_reset_token
+from ..auth import (
+    get_current_user,
+    get_password_hash,
+    hash_reset_token,
+    invalidate_user_auth_cache,
+    revoke_org_sessions,
+)
 from ..email_service import dispatch_email_in_background, send_client_welcome_email
 
 router = APIRouter(prefix="/api/organizations", tags=["Organizations"], dependencies=[Depends(get_current_user)])
@@ -83,9 +89,10 @@ def get_organizations(
     where_sql = " AND ".join(where_clauses)
 
     with get_db_cursor() as cur:
-        cur.execute(f"SELECT COUNT(*) FROM organizations o WHERE {where_sql};", tuple(params))
-        total_count = cur.fetchone()[0]
-        response.headers["X-Total-Count"] = str(total_count)
+        total_count: Optional[int] = None
+        if limit is not None or skip > 0:
+            cur.execute(f"SELECT COUNT(*) FROM organizations o WHERE {where_sql};", tuple(params))
+            total_count = cur.fetchone()[0]
 
         query = f"""
             SELECT o.*,
@@ -106,6 +113,7 @@ def get_organizations(
         cur.execute(query, tuple(query_params))
 
         rows = cur.fetchall()
+        response.headers["X-Total-Count"] = str(total_count if total_count is not None else len(rows))
         cols = [desc[0] for desc in cur.description]
         results = []
         for r in rows:
@@ -318,10 +326,10 @@ def create_organization(payload: OrganizationCreate, background_tasks: Backgroun
             cur.execute("""
                 INSERT INTO users (
                     organization_id, email, password_hash, first_name, last_name, role, phone_number, is_active,
-                    reset_token, reset_token_expires_at, created_by
+                    must_change_password, reset_token, reset_token_expires_at, created_by
                 ) VALUES (
                     %s, %s, %s, %s, %s, 'SITE_ADMIN', %s, TRUE,
-                    %s, %s, %s
+                    TRUE, %s, %s, %s
                 );
             """, (
                 new_org_id,
@@ -599,6 +607,7 @@ def update_organization(org_id: str, payload: OrganizationUpdate, current_user: 
                     updated_at = CURRENT_TIMESTAMP
                 WHERE organization_id = %s AND (is_deleted IS NOT TRUE);
             """, (real_org_id,))
+            revoke_org_sessions(cur, real_org_id)
 
         cur.execute(f"""
             UPDATE organizations
@@ -620,7 +629,10 @@ def update_organization(org_id: str, payload: OrganizationUpdate, current_user: 
             d["deleted_by"] = str(d["deleted_by"])
         if d.get("onboarding_date"):
             d["onboarding_date"] = str(d["onboarding_date"])
-        return OrganizationResponse(**d)
+        org_response = OrganizationResponse(**d)
+
+    invalidate_user_auth_cache(organization_id=org_response.id)
+    return org_response
 
 @router.delete("/{org_id}", status_code=status.HTTP_200_OK)
 def delete_organization(org_id: str, current_user: dict = Depends(get_current_user)):
@@ -659,6 +671,7 @@ def delete_organization(org_id: str, current_user: dict = Depends(get_current_us
                 token_version = token_version + 1
             WHERE organization_id = %s AND (is_deleted IS NOT TRUE);
         """, (current_user.get("id"), real_org_id))
+        revoke_org_sessions(cur, real_org_id)
 
         cur.execute("""
             UPDATE organizations
@@ -669,7 +682,9 @@ def delete_organization(org_id: str, current_user: dict = Depends(get_current_us
                 status = 'Archived'
             WHERE id = %s;
         """, (current_user.get("id"), real_org_id))
-        return {"success": True, "message": "Client organization deleted successfully.", "id": real_org_id}
+
+    invalidate_user_auth_cache(organization_id=real_org_id)
+    return {"success": True, "message": "Client organization deleted successfully.", "id": real_org_id}
 
 @router.post("/bulk-delete", status_code=status.HTTP_200_OK)
 def bulk_delete_organizations(payload: BulkDeleteRequest, current_user: dict = Depends(get_current_user)):
@@ -697,16 +712,6 @@ def bulk_delete_organizations(payload: BulkDeleteRequest, current_user: dict = D
             )
 
         cur.execute("""
-            UPDATE users
-            SET is_active = FALSE,
-                is_deleted = TRUE,
-                deleted_at = CURRENT_TIMESTAMP,
-                deleted_by = %s,
-                token_version = token_version + 1
-            WHERE organization_id::text = ANY(%s) AND (is_deleted IS NOT TRUE);
-        """, (current_user.get("id"), payload.ids))
-
-        cur.execute("""
             UPDATE organizations
             SET is_deleted = TRUE,
                 deleted_at = CURRENT_TIMESTAMP,
@@ -717,5 +722,21 @@ def bulk_delete_organizations(payload: BulkDeleteRequest, current_user: dict = D
             RETURNING id;
         """, (current_user.get("id"), payload.ids))
         deleted_ids = [str(r[0]) for r in cur.fetchall()]
-        return {"message": f"Successfully deleted {len(deleted_ids)} client(s).", "deleted_ids": deleted_ids}
+
+        if deleted_ids:
+            cur.execute("""
+                UPDATE users
+                SET is_active = FALSE,
+                    is_deleted = TRUE,
+                    deleted_at = CURRENT_TIMESTAMP,
+                    deleted_by = %s,
+                    token_version = token_version + 1
+                WHERE organization_id = ANY(%s::uuid[]) AND (is_deleted IS NOT TRUE);
+            """, (current_user.get("id"), deleted_ids))
+            for deleted_id in deleted_ids:
+                revoke_org_sessions(cur, deleted_id)
+
+    for deleted_id in deleted_ids:
+        invalidate_user_auth_cache(organization_id=deleted_id)
+    return {"message": f"Successfully deleted {len(deleted_ids)} client(s).", "deleted_ids": deleted_ids}
 

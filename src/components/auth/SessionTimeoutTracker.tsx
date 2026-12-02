@@ -1,82 +1,165 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { useAuth } from '../../hooks';
+import { useOptionalAuth } from '../../hooks';
+import { authApi, settingsApi } from '../../services/api';
 
-// Production session idle timeout: strictly 15 minutes (900,000 ms)
-export const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+export const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
 const LAST_ACTIVE_KEY = 'foodie_last_active_time';
-const THROTTLE_INTERVAL_MS = 3000; // Throttle activity writes to localStorage to every 3 seconds
+const THROTTLE_INTERVAL_MS = 2000;
+const POLICY_SYNC_INTERVAL_MS = 15000;
+const SERVER_HEARTBEAT_INTERVAL_MS = 20000;
+
+const safeGetItem = (key: string): string | null => {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+};
+
+const safeSetItem = (key: string, value: string): void => {
+  try {
+    localStorage.setItem(key, value);
+  } catch {}
+};
 
 export const SessionTimeoutTracker: React.FC = () => {
-  const { isAuthenticated, user, logout } = useAuth();
+  const auth = useOptionalAuth();
   const navigate = useNavigate();
   const location = useLocation();
+
+  const isAuthenticated = auth?.isAuthenticated ?? false;
+  const user = auth?.user ?? null;
+  const logout = auth?.logout;
+
   const lastWriteRef = useRef<number>(0);
-  const locationRef = useRef(location);
-  const userEmailRef = useRef<string>(user?.email || '');
+  const lastHeartbeatRef = useRef<number>(0);
+  const timeoutLimitMsRef = useRef<number>(DEFAULT_TIMEOUT_MS);
+  const requestIdRef = useRef<number>(0);
+  const isExpiringRef = useRef<boolean>(false);
+  const locationRef = useRef<string>(location.pathname + location.search);
 
   useEffect(() => {
-    locationRef.current = location;
-  }, [location]);
+    locationRef.current = location.pathname + location.search;
+  }, [location.pathname, location.search]);
 
-  useEffect(() => {
-    userEmailRef.current = user?.email || '';
-  }, [user?.email]);
+  const handleExpire = useCallback(() => {
+    if (isExpiringRef.current) return;
+    isExpiringRef.current = true;
 
-  useEffect(() => {
-    // Only track idle session timeout when the user is logged in
-    if (!isAuthenticated) {
-      lastWriteRef.current = 0;
-      return;
+    const userEmail = user?.email || '';
+    const currentPath = locationRef.current;
+    if (currentPath && !currentPath.startsWith('/login')) {
+      try {
+        sessionStorage.setItem('foodie_redirect_after_login', currentPath);
+      } catch {}
     }
-
-    const now = Date.now();
-    const existingRaw = localStorage.getItem(LAST_ACTIVE_KEY);
-    const existingParsed = existingRaw ? Number(existingRaw) : NaN;
-    if (!Number.isFinite(existingParsed) || existingParsed <= 0) {
-      localStorage.setItem(LAST_ACTIVE_KEY, now.toString());
-      lastWriteRef.current = now;
-    } else {
-      lastWriteRef.current = existingParsed;
-    }
-
-    const getEffectiveTimeout = (): number => {
-      const devOverride = (window as any).__FOODIE_SESSION_TIMEOUT_MS__;
-      return typeof devOverride === 'number' && devOverride > 0 ? devOverride : IDLE_TIMEOUT_MS;
-    };
-
-    const handleExpire = () => {
-      const currentLoc = locationRef.current;
-      const userEmail = userEmailRef.current;
-      if (currentLoc.pathname && currentLoc.pathname !== '/login') {
-        sessionStorage.setItem('foodie_redirect_after_login', currentLoc.pathname + currentLoc.search);
-      }
+    try {
       sessionStorage.setItem('foodie_session_expired', 'true');
       sessionStorage.removeItem('foodie_signed_out');
       if (userEmail) {
         sessionStorage.setItem('foodie_expired_email', userEmail);
       }
       localStorage.removeItem(LAST_ACTIVE_KEY);
-      logout('session_expired');
-      navigate(`/login?view=expired${userEmail ? `&email=${encodeURIComponent(userEmail)}` : ''}`, {
-        replace: true,
-      });
+    } catch {}
+
+    if (logout) logout('session_expired');
+    navigate(`/login?view=expired${userEmail ? `&email=${encodeURIComponent(userEmail)}` : ''}`, {
+      replace: true,
+    });
+  }, [user?.email, logout, navigate]);
+
+  const applyEffectiveMinutes = useCallback(
+    (minutes: number) => {
+      if (!Number.isFinite(minutes) || minutes <= 0) return;
+      const ms = minutes * 60 * 1000;
+      timeoutLimitMsRef.current = ms;
+
+      const storedTimeStr = safeGetItem(LAST_ACTIVE_KEY);
+      const lastActive = storedTimeStr ? Number(storedTimeStr) : lastWriteRef.current;
+      const elapsedMs = Date.now() - (isNaN(lastActive) ? lastWriteRef.current : lastActive);
+      if (elapsedMs >= ms) {
+        handleExpire();
+      }
+    },
+    [handleExpire]
+  );
+
+  // Fetch effective session timeout dynamically from server without bumping idle activity
+  const fetchEffectiveTimeout = useCallback(async () => {
+    if (!isAuthenticated) return;
+    const currentReqId = ++requestIdRef.current;
+    try {
+      const res = await settingsApi.getEffectiveTimeout();
+      if (currentReqId === requestIdRef.current && res && res.effective_timeout_minutes > 0) {
+        applyEffectiveMinutes(res.effective_timeout_minutes);
+      }
+    } catch {
+      // Preserve confirmed timeout on transient network error
+    }
+  }, [isAuthenticated, applyEffectiveMinutes]);
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      isExpiringRef.current = false;
+      requestIdRef.current += 1;
+      timeoutLimitMsRef.current = DEFAULT_TIMEOUT_MS;
+      return;
+    }
+
+    isExpiringRef.current = false;
+    fetchEffectiveTimeout();
+
+    const initialNow = Date.now();
+    lastWriteRef.current = initialNow;
+    lastHeartbeatRef.current = initialNow;
+    safeSetItem(LAST_ACTIVE_KEY, initialNow.toString());
+
+    const handleSettingsUpdated = () => {
+      const now = Date.now();
+      lastWriteRef.current = now;
+      lastHeartbeatRef.current = now;
+      safeSetItem(LAST_ACTIVE_KEY, now.toString());
+      fetchEffectiveTimeout();
+    };
+    window.addEventListener('foodie:settings-updated', handleSettingsUpdated);
+
+    const getLimitMs = (): number => {
+      const devOverride = (window as any).__FOODIE_SESSION_TIMEOUT_MS__;
+      if (typeof devOverride === 'number' && devOverride > 0) {
+        return devOverride;
+      }
+      return timeoutLimitMsRef.current;
     };
 
     const checkInactivity = () => {
-      const storedTimeStr = localStorage.getItem(LAST_ACTIVE_KEY);
-      const lastActive = storedTimeStr ? Number(storedTimeStr) : Date.now();
-      const elapsed = Date.now() - lastActive;
-      if (elapsed >= getEffectiveTimeout()) {
+      const storedTimeStr = safeGetItem(LAST_ACTIVE_KEY);
+      const lastActive = storedTimeStr ? Number(storedTimeStr) : lastWriteRef.current;
+      const elapsedMs = Date.now() - (isNaN(lastActive) ? lastWriteRef.current : lastActive);
+      const currentLimit = getLimitMs();
+
+      if (elapsedMs >= currentLimit) {
         handleExpire();
       }
     };
 
     const recordUserActivity = () => {
-      const ts = Date.now();
-      if (ts - lastWriteRef.current > THROTTLE_INTERVAL_MS) {
-        lastWriteRef.current = ts;
-        localStorage.setItem(LAST_ACTIVE_KEY, ts.toString());
+      if (isExpiringRef.current) return;
+      const now = Date.now();
+      if (now - lastWriteRef.current > THROTTLE_INTERVAL_MS) {
+        lastWriteRef.current = now;
+        safeSetItem(LAST_ACTIVE_KEY, now.toString());
+      }
+      if (now - lastHeartbeatRef.current >= SERVER_HEARTBEAT_INTERVAL_MS) {
+        lastHeartbeatRef.current = now;
+        authApi
+          .heartbeat()
+          .then((res) => {
+            if (res && res.effective_timeout_minutes > 0) {
+              applyEffectiveMinutes(res.effective_timeout_minutes);
+            }
+          })
+          .catch(() => {});
       }
     };
 
@@ -85,11 +168,20 @@ export const SessionTimeoutTracker: React.FC = () => {
       window.addEventListener(event, recordUserActivity, { passive: true });
     });
 
-    const intervalId = window.setInterval(checkInactivity, 5000);
+    const intervalId = window.setInterval(checkInactivity, 1000);
+    const policySyncId = window.setInterval(fetchEffectiveTimeout, POLICY_SYNC_INTERVAL_MS);
 
     const handleStorageChange = (e: StorageEvent) => {
       if (e.key === LAST_ACTIVE_KEY && e.newValue) {
-        lastWriteRef.current = Number(e.newValue);
+        const remoteTime = Number(e.newValue);
+        if (!isNaN(remoteTime) && remoteTime > lastWriteRef.current) {
+          lastWriteRef.current = remoteTime;
+          lastHeartbeatRef.current = Math.max(lastHeartbeatRef.current, remoteTime);
+        }
+      }
+      // Cross-tab synchronization when settings are updated in another tab/window
+      if (e.key === 'foodie:settings_updated_at') {
+        fetchEffectiveTimeout();
       }
     };
     window.addEventListener('storage', handleStorageChange);
@@ -97,6 +189,9 @@ export const SessionTimeoutTracker: React.FC = () => {
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
         checkInactivity();
+        if (!isExpiringRef.current) {
+          fetchEffectiveTimeout();
+        }
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -107,11 +202,13 @@ export const SessionTimeoutTracker: React.FC = () => {
         window.removeEventListener(event, recordUserActivity);
       });
       window.clearInterval(intervalId);
+      window.clearInterval(policySyncId);
       window.removeEventListener('storage', handleStorageChange);
+      window.removeEventListener('foodie:settings-updated', handleSettingsUpdated);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       window.removeEventListener('focus', handleVisibilityOrFocus);
     };
-  }, [isAuthenticated, logout, navigate]);
+  }, [isAuthenticated, fetchEffectiveTimeout, applyEffectiveMinutes, handleExpire]);
 
   return null;
 };

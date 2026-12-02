@@ -9,8 +9,8 @@ import {
 import {
   machinesApi,
   calculateOneYearLeaseEndDate,
-  getTodayIsoDate,
 } from '../../services/api';
+import { getLocalTodayISO } from '../../utils/validators';
 import { Button } from '../common/ui';
 import type { Organization, Machine } from '../../types';
 import { AssignMachinesSection } from './AssignMachinesSection';
@@ -33,7 +33,7 @@ export const AssignMachineView: React.FC<AssignMachineViewProps> = ({
 }) => {
   const [availableMachines, setAvailableMachines] = useState<Machine[]>([]);
   const [rows, setRows] = useState<AssignMachineRow[]>(() => {
-    const todayStr = getTodayIsoDate();
+    const todayStr = getLocalTodayISO();
     return [
       {
         machine_id: '',
@@ -93,7 +93,7 @@ export const AssignMachineView: React.FC<AssignMachineViewProps> = ({
   };
 
   const handleAddRow = () => {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalTodayISO();
     setRows((prev) => [
       ...prev,
       {
@@ -106,7 +106,7 @@ export const AssignMachineView: React.FC<AssignMachineViewProps> = ({
   };
 
   const handleRemoveRow = (index: number) => {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalTodayISO();
     if (rows.length === 1) {
       setRows([
         {
@@ -137,8 +137,13 @@ export const AssignMachineView: React.FC<AssignMachineViewProps> = ({
       return;
     }
 
+    const todayLocal = getLocalTodayISO();
     for (let i = 0; i < selectedRows.length; i++) {
       const row = selectedRows[i];
+      if (row.lease_start_date && row.lease_start_date < todayLocal) {
+        setError(`Row #${i + 1}: Lease start date cannot be in the past.`);
+        return;
+      }
       if (row.lease_start_date && row.lease_end_date && row.lease_end_date < row.lease_start_date) {
         setError(`Row #${i + 1}: Lease end date cannot be earlier than lease start date.`);
         return;

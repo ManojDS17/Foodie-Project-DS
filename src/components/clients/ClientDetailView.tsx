@@ -76,7 +76,14 @@ export const ClientDetailView: React.FC<ClientDetailViewProps> = ({
     machines,
     users,
     activeTab,
-    isModalOpen: Boolean(editingUser || removingUser || terminatingMachine || managingOperator),
+    isModalOpen: Boolean(
+      viewingMachine ||
+        editingAssignedMachine ||
+        editingUser ||
+        removingUser ||
+        terminatingMachine ||
+        managingOperator
+    ),
     onUpdateMachine,
     onToast: setToast,
   });

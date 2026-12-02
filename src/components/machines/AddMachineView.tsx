@@ -14,6 +14,11 @@ import {
   validateLocationDescription,
 } from '../../services/api';
 import { Button } from '../common/ui';
+import {
+  CANONICAL_MACHINE_MODELS,
+  resolveModelCapacity,
+  sortMachineModels,
+} from '../../utils/machineModels';
 import type { Machine, MachineModel } from '../../types';
 
 export interface MachineLocationAndSpecsValues {
@@ -318,16 +323,13 @@ export const AddMachineView: React.FC<AddMachineViewProps> = ({
     machinesApi
       .getModels()
       .then((data) => {
-        const order = ['F25', 'F100', 'F500', 'F1000'];
-        const sorted = [...data].sort((a, b) => {
-          const idxA = order.indexOf(a.model_code);
-          const idxB = order.indexOf(b.model_code);
-          if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-          return a.model_code.localeCompare(b.model_code);
-        });
+        const sorted = sortMachineModels(data.length > 0 ? data : [...CANONICAL_MACHINE_MODELS]);
         setMachineModels(sorted);
       })
-      .catch((err) => console.error('Failed to load machine models:', err));
+      .catch((err) => {
+        console.error('Failed to load machine models:', err);
+        setMachineModels([...CANONICAL_MACHINE_MODELS]);
+      });
   }, []);
 
   const handleChange = (
@@ -338,13 +340,10 @@ export const AddMachineView: React.FC<AddMachineViewProps> = ({
       const checked = (e.target as HTMLInputElement).checked;
       setFormData((prev) => ({ ...prev, [name]: checked }));
     } else if (name === 'model') {
-      const selectedModel = machineModels.find(
-        (m) => m.model_code === value || m.display_name === value
-      );
       setFormData((prev) => ({
         ...prev,
         model: value,
-        capacity: selectedModel?.capacity || '',
+        capacity: resolveModelCapacity(value, machineModels),
       }));
     } else {
       setFormData((prev) => ({ ...prev, [name]: value }));

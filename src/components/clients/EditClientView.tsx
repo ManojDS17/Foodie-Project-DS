@@ -14,6 +14,7 @@ import {
   isValidEmail,
   getCompanyInitials,
 } from '../../services/api';
+import { validateWebsiteUrl } from '../../utils/validators';
 import { Button } from '../common/ui';
 import { ClientDetailsSection, type ClientDetailsFieldsValues } from './AddClientView';
 import type { Organization } from '../../types';
@@ -119,6 +120,17 @@ export const EditClientView: React.FC<EditClientViewProps> = ({
     if (!formData.billing_address.trim()) {
       setError('Please enter the billing address.');
       return;
+    }
+    if (formData.billing_address.trim().length > 250) {
+      setError('Billing address cannot exceed 250 characters.');
+      return;
+    }
+    if (formData.website.trim()) {
+      const websiteErr = validateWebsiteUrl(formData.website);
+      if (websiteErr) {
+        setError(websiteErr);
+        return;
+      }
     }
     if (formData.phone_number.trim()) {
       const phoneErr = validatePhoneNumberInput(formData.phone_number);
@@ -375,6 +387,7 @@ export const EditClientView: React.FC<EditClientViewProps> = ({
                 value={formData.website}
                 onChange={handleChange}
                 placeholder="e.g. https://company.com"
+                maxLength={200}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs"
               />
             </div>
@@ -390,6 +403,7 @@ export const EditClientView: React.FC<EditClientViewProps> = ({
                 value={formData.billing_address}
                 onChange={handleChange}
                 placeholder="e.g. Railway Ave, Mount Isa QLD 4825"
+                maxLength={250}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs"
                 required
               />

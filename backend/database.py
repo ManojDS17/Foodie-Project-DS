@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -17,31 +19,202 @@ DB_PORT = int(os.getenv("DB_PORT", "5432"))
 DB_NAME = os.getenv("DB_NAME", "foodie_db")
 DB_USER = os.getenv("DB_USER", "postgres")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "")
+DB_SSLMODE = os.getenv("DB_SSLMODE", "").strip()
 
-pool = ThreadedConnectionPool(
-    minconn=1,
-    maxconn=20,
-    host=DB_HOST,
-    port=DB_PORT,
-    dbname=DB_NAME,
-    user=DB_USER,
-    password=DB_PASSWORD
-)
+_pool_kwargs = {
+    "minconn": 3,
+    "maxconn": 30,
+    "host": DB_HOST,
+    "port": DB_PORT,
+    "dbname": DB_NAME,
+    "user": DB_USER,
+    "password": DB_PASSWORD,
+    "connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT", "5")),
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+}
+if DB_SSLMODE:
+    _pool_kwargs["sslmode"] = DB_SSLMODE
+
+pool = ThreadedConnectionPool(**_pool_kwargs)
+_pool_sem = threading.BoundedSemaphore(30)
+
+_telemetry_pool = None
+_telemetry_pool_lock = threading.Lock()
+_telemetry_pool_sem = threading.BoundedSemaphore(20)
+_telemetry_pool_last_error_at = 0.0
+_TELEMETRY_POOL_FAIL_COOLDOWN_SECONDS = 5.0
+
+
+def has_separate_telemetry_db() -> bool:
+    return bool(os.getenv("TELEMETRY_DB_HOST", "").strip())
+
+
+def _get_telemetry_pool(timeout: float = 15.0) -> ThreadedConnectionPool:
+    global _telemetry_pool, _telemetry_pool_last_error_at
+    if _telemetry_pool is not None:
+        return _telemetry_pool
+
+    acquired = _telemetry_pool_lock.acquire(timeout=max(timeout, 0.1))
+    if not acquired:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telemetry database connection busy. Please try again.",
+        )
+    try:
+        if _telemetry_pool is not None:
+            return _telemetry_pool
+        if (
+            _telemetry_pool_last_error_at > 0
+            and (time.monotonic() - _telemetry_pool_last_error_at) < _TELEMETRY_POOL_FAIL_COOLDOWN_SECONDS
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Telemetry database temporarily unavailable. Please try again.",
+            )
+
+        t_host = os.getenv("TELEMETRY_DB_HOST", "").strip()
+        raw_port = os.getenv("TELEMETRY_DB_PORT", "5432").strip() or "5432"
+        try:
+            t_port = int(raw_port)
+            if not (1 <= t_port <= 65535):
+                raise ValueError("Port out of range")
+        except ValueError as exc:
+            _telemetry_pool_last_error_at = time.monotonic()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Telemetry database configuration is invalid.",
+            ) from exc
+        t_name = os.getenv("TELEMETRY_DB_NAME", DB_NAME).strip()
+        t_user = os.getenv("TELEMETRY_DB_USER", DB_USER).strip()
+        t_password = os.getenv("TELEMETRY_DB_PASSWORD", DB_PASSWORD)
+        t_sslmode = os.getenv("TELEMETRY_DB_SSLMODE", DB_SSLMODE).strip()
+
+        t_kwargs = {
+            "minconn": 1,
+            "maxconn": 20,
+            "host": t_host,
+            "port": t_port,
+            "dbname": t_name,
+            "user": t_user,
+            "password": t_password,
+            "connect_timeout": max(1, min(5, int(timeout))),
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 3,
+            "options": "-c default_transaction_read_only=on",
+        }
+        if t_sslmode:
+            t_kwargs["sslmode"] = t_sslmode
+
+        try:
+            _telemetry_pool = ThreadedConnectionPool(**t_kwargs)
+            _telemetry_pool_last_error_at = 0.0
+            return _telemetry_pool
+        except Exception:
+            _telemetry_pool_last_error_at = time.monotonic()
+            raise
+    finally:
+        _telemetry_pool_lock.release()
+
 
 @contextmanager
 def get_db_cursor(commit=False):
     """Context manager for acquiring a database connection and cursor from the pool."""
-    conn = pool.getconn()
+    if not _pool_sem.acquire(timeout=15):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database connection busy. Please try again.",
+        )
+    conn = None
+    broken = False
     try:
+        conn = pool.getconn()
+        if getattr(conn, "closed", 0):
+            pool.putconn(conn, close=True)
+            conn = pool.getconn()
         with conn.cursor() as cur:
             yield cur
             if commit:
                 conn.commit()
-    except Exception:
-        conn.rollback()
+    except Exception as exc:
+        broken = bool(
+            (conn is not None and conn.closed)
+            or isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
+        )
+        if conn is not None and not conn.closed and not broken:
+            try:
+                conn.rollback()
+            except Exception:
+                broken = True
         raise
     finally:
-        pool.putconn(conn)
+        try:
+            if conn is not None:
+                pool.putconn(conn, close=broken or bool(conn.closed))
+        finally:
+            _pool_sem.release()
+
+
+@contextmanager
+def get_telemetry_cursor():
+    """Acquire a strictly read-only snapshot cursor for telemetry reads (falls back to main DB when unified)."""
+    if not has_separate_telemetry_db():
+        with get_db_cursor(commit=False) as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;")
+            try:
+                yield cur
+            finally:
+                conn = getattr(cur, "connection", None)
+                if conn is not None and not conn.closed:
+                    conn.rollback()
+        return
+
+    deadline = time.monotonic() + 15.0
+    if not _telemetry_pool_sem.acquire(timeout=15):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telemetry database connection busy. Please try again.",
+        )
+    t_pool = None
+    conn = None
+    broken = False
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Telemetry database connection busy. Please try again.",
+            )
+        t_pool = _get_telemetry_pool(timeout=remaining)
+        conn = t_pool.getconn()
+        if not conn.readonly:
+            conn.set_session(readonly=True)
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;")
+            yield cur
+        if not conn.closed:
+            conn.rollback()
+    except Exception as exc:
+        broken = bool(
+            (conn is not None and conn.closed)
+            or isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
+        )
+        if conn is not None and not conn.closed and not broken:
+            try:
+                conn.rollback()
+            except Exception:
+                broken = True
+        raise
+    finally:
+        try:
+            if conn is not None and t_pool is not None:
+                t_pool.putconn(conn, close=broken or bool(conn.closed))
+        finally:
+            _telemetry_pool_sem.release()
 
 def run_schema_migrations(cur, *, apply_destructive_cleanup: bool = False):
     """Execute explicit schema migrations; destructive cleanup requires opt-in."""
@@ -110,6 +283,9 @@ def run_schema_migrations(cur, *, apply_destructive_cleanup: bool = False):
             updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
         );
         ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INT NOT NULL DEFAULT 1;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_enabled BOOLEAN DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_setup_required BOOLEAN DEFAULT FALSE;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token VARCHAR(255);
         ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token_expires_at TIMESTAMP WITH TIME ZONE;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;
@@ -228,6 +404,87 @@ def run_schema_migrations(cur, *, apply_destructive_cleanup: bool = False):
         ALTER TABLE machine_assign_to_operators ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL;
     """)
 
+    # 7. Settings schema migrations
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+            session_timeout_minutes INT DEFAULT NULL,
+            fallback_session_timeout_minutes INT DEFAULT NULL,
+            created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+            updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+            deleted_by UUID REFERENCES users(id) ON DELETE SET NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            deleted_at TIMESTAMP WITH TIME ZONE DEFAULT NULL,
+            is_deleted BOOLEAN DEFAULT FALSE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_settings_unique_scope
+        ON settings ((COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid)))
+        WHERE (is_deleted IS NOT TRUE);
+
+        INSERT INTO settings (organization_id, session_timeout_minutes, fallback_session_timeout_minutes)
+        SELECT NULL, NULL, NULL
+        WHERE NOT EXISTS (
+            SELECT 1 FROM settings WHERE organization_id IS NULL AND is_deleted IS NOT TRUE
+        );
+    """)
+
+    # 8. Two-Factor Authentication, Sessions, Rate Limits & Login Audit Logs
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_two_factor (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE UNIQUE,
+            secret_key VARCHAR(255) NOT NULL,
+            is_enabled BOOLEAN DEFAULT FALSE,
+            enabled_at TIMESTAMP WITH TIME ZONE DEFAULT NULL,
+            last_verified_at TIMESTAMP WITH TIME ZONE DEFAULT NULL,
+            last_verified_counter BIGINT DEFAULT NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        );
+        ALTER TABLE user_two_factor ADD COLUMN IF NOT EXISTS last_verified_counter BIGINT DEFAULT NULL;
+        CREATE INDEX IF NOT EXISTS idx_utf_user_id ON user_two_factor(user_id);
+
+        CREATE TABLE IF NOT EXISTS login_audit_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            email VARCHAR(255) NOT NULL,
+            role VARCHAR(50) NOT NULL,
+            organization_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
+            invited_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+            invited_by_org_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
+            is_first_login BOOLEAN DEFAULT FALSE,
+            ip_address VARCHAR(100),
+            user_agent TEXT,
+            login_timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_lal_user_id ON login_audit_logs(user_id);
+        CREATE INDEX IF NOT EXISTS idx_lal_login_timestamp ON login_audit_logs(login_timestamp);
+
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_version INT NOT NULL DEFAULT 1,
+            last_activity_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            is_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+            ip_address VARCHAR(100),
+            user_agent TEXT,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_us_user_id ON user_sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_us_lookup ON user_sessions(id, is_revoked);
+
+        CREATE TABLE IF NOT EXISTS rate_limit_events (
+            id BIGSERIAL PRIMARY KEY,
+            rate_key TEXT NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        ALTER TABLE rate_limit_events ALTER COLUMN rate_key TYPE TEXT;
+        CREATE INDEX IF NOT EXISTS idx_rle_key_created ON rate_limit_events(rate_key, created_at);
+    """)
+
     if apply_destructive_cleanup:
         cur.execute("""
             ALTER TABLE users DROP COLUMN IF EXISTS assigned_site_id;
@@ -248,10 +505,19 @@ _REQUIRED_TABLES = (
     "machines",
     "machine_leases",
     "machine_assign_to_operators",
+    "settings",
+    "user_two_factor",
+    "login_audit_logs",
+    "user_sessions",
+    "rate_limit_events",
 )
 
 _REQUIRED_COLUMNS = (
     ("users", "token_version"),
+    ("users", "must_change_password"),
+    ("users", "two_factor_enabled"),
+    ("users", "two_factor_setup_required"),
+    ("user_two_factor", "last_verified_counter"),
     ("users", "reset_token"),
     ("users", "reset_token_expires_at"),
     ("users", "is_deleted"),
@@ -308,7 +574,6 @@ def verify_schema_compatibility(cur) -> None:
             raise RuntimeError(
                 f"Required column '{table_name}.{col_name}' is missing. Run: python -m backend.migrate"
             )
-
 
 def init_db():
     """Verify database connection and schema compatibility on startup without running DDL or demo seeding."""

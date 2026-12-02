@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   MapPin,
   Calendar,
@@ -13,10 +13,12 @@ import {
   ArrowLeft,
   Cpu,
   Building2,
+  RefreshCw,
 } from 'lucide-react';
-import { useAuth } from '../../hooks';
+import { useAuth, useSilentRefresh } from '../../hooks';
 import { Button } from '../common/ui';
-import { formatDate } from '../../services/api';
+import { formatDate, machinesApi } from '../../services/api';
+import { ConnectivityBadge, OperationalStatusBadge } from './MachineStatusBadges';
 import type { Machine } from '../../types';
 
 export interface MachineDetailViewProps {
@@ -37,18 +39,101 @@ export const MachineDetailView: React.FC<MachineDetailViewProps> = ({
   const { user } = useAuth();
   const isOem = user?.role === 'OEM_MANAGER';
 
-  const opStatus = machine.operational_status || 'Idle';
-  const isAssigned = Boolean(machine.organization_id);
-  const telemetry = machine.telemetry ?? null;
+  const [liveMachine, setLiveMachine] = useState<Machine>(machine);
+  const [prevMachine, setPrevMachine] = useState<Machine>(machine);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const activeMachineIdRef = useRef<string>(machine.id);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const refreshSeqRef = useRef<number>(0);
 
-  const hasTempPair =
-    telemetry?.inside_temp !== null &&
-    telemetry?.inside_temp !== undefined &&
-    telemetry?.outside_temp !== null &&
-    telemetry?.outside_temp !== undefined;
+  if (machine !== prevMachine) {
+    setPrevMachine(machine);
+    setLiveMachine(machine);
+    setIsRefreshing(false);
+    setRefreshError(null);
+  }
+
+  useEffect(() => {
+    activeMachineIdRef.current = machine.id;
+    refreshSeqRef.current += 1;
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
+    return () => {
+      refreshAbortRef.current?.abort();
+    };
+  }, [machine]);
+
+  const refreshMachine = useCallback(async (signal?: AbortSignal, silent = false): Promise<boolean> => {
+    const targetId = activeMachineIdRef.current;
+    refreshAbortRef.current?.abort();
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
+    const seq = ++refreshSeqRef.current;
+
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    if (!silent) {
+      setIsRefreshing(true);
+      setRefreshError(null);
+    }
+
+    try {
+      const fresh = await machinesApi.getById(targetId, controller.signal);
+      if (
+        controller.signal.aborted ||
+        seq !== refreshSeqRef.current ||
+        activeMachineIdRef.current !== targetId
+      ) {
+        return false;
+      }
+      setLiveMachine(fresh);
+      setRefreshError(null);
+      return true;
+    } catch (err: any) {
+      if (
+        err?.name === 'AbortError' ||
+        controller.signal.aborted ||
+        seq !== refreshSeqRef.current
+      ) {
+        return false;
+      }
+      if (!silent) {
+        setRefreshError(err?.message || 'Unable to refresh telemetry.');
+      }
+      return false;
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
+      if (!silent && seq === refreshSeqRef.current && activeMachineIdRef.current === targetId) {
+        setIsRefreshing(false);
+      }
+    }
+  }, []);
+
+  const handleRefresh = () => refreshMachine(undefined, false);
+
+  useSilentRefresh((signal) => refreshMachine(signal, true), {
+    intervalMs: 10000,
+    enabled: !isRefreshing,
+  });
+
+  const isAssigned = Boolean(liveMachine.organization_id);
+  const telemetry = liveMachine.telemetry ?? null;
 
   const insideTemp = telemetry?.inside_temp ?? null;
   const outsideTemp = telemetry?.outside_temp ?? null;
+  const isFeedOnline = String(liveMachine.connectivity_status || '').toLowerCase() === 'online';
+  const tempSummary =
+    insideTemp !== null && outsideTemp !== null
+      ? `Inside ${insideTemp} °C · Outside ${outsideTemp} °C`
+      : insideTemp !== null
+      ? `Inside ${insideTemp} °C`
+      : outsideTemp !== null
+      ? `Outside ${outsideTemp} °C`
+      : isFeedOnline
+      ? 'Temperature unavailable'
+      : 'Telemetry not connected';
   const humidity = telemetry?.humidity ?? null;
 
   const energyUsedToday = telemetry?.energy_used_today ?? null;
@@ -91,7 +176,7 @@ export const MachineDetailView: React.FC<MachineDetailViewProps> = ({
         </button>
         <span>/</span>
         <span className="font-bold text-foreground">
-          {machine.machine_code || machine.serial_number}
+          {liveMachine.machine_code || liveMachine.serial_number}
         </span>
       </nav>
 
@@ -104,26 +189,28 @@ export const MachineDetailView: React.FC<MachineDetailViewProps> = ({
           <div className="flex flex-col gap-1">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl sm:text-2xl font-bold text-foreground tracking-tight">
-                {machine.machine_code || machine.serial_number}
+                {liveMachine.machine_code || liveMachine.serial_number}
               </h1>
-              <span className="text-sm sm:text-base font-semibold text-foreground-muted">
-                {machine.model || 'Foodie F100'}
-              </span>
+              {liveMachine.model && (
+                <span className="text-sm sm:text-base font-semibold text-foreground-muted">
+                  {liveMachine.model}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-foreground-muted">
               {isAssigned ? (
                 <>
-                  {machine.lease_start_date && (
+                  {liveMachine.lease_start_date && (
                     <span className="flex items-center gap-1.5">
                       <Calendar className="w-3.5 h-3.5 text-foreground-subtle" />
-                      <span>Lease start date: {formatLeaseDate(machine.lease_start_date)}</span>
+                      <span>Lease start date: {formatLeaseDate(liveMachine.lease_start_date)}</span>
                     </span>
                   )}
-                  {isOem && machine.company_name && (
+                  {isOem && liveMachine.company_name && (
                     <span className="flex items-center gap-1.5 font-medium text-foreground">
                       <Building2 className="w-3.5 h-3.5 text-foreground-subtle" />
-                      <span>{machine.company_name}</span>
+                      <span>{liveMachine.company_name}</span>
                     </span>
                   )}
                 </>
@@ -134,64 +221,45 @@ export const MachineDetailView: React.FC<MachineDetailViewProps> = ({
                 </span>
               )}
               {isAssigned ? (
-                machine.lease_location_label && machine.lease_location_label.trim() ? (
+                liveMachine.lease_location_label && liveMachine.lease_location_label.trim() ? (
                   <span className="flex items-center gap-1.5">
                     <MapPin className="w-3.5 h-3.5 text-foreground-subtle" />
-                    <span>{machine.lease_location_label.trim()}</span>
+                    <span>{liveMachine.lease_location_label.trim()}</span>
                   </span>
                 ) : null
               ) : (
-                isOem && (machine.location_label || machine.site_name) && (
+                isOem && (liveMachine.location_label || liveMachine.site_name) && (
                   <span className="flex items-center gap-1.5">
                     <MapPin className="w-3.5 h-3.5 text-foreground-subtle" />
-                    <span>{(machine.location_label || machine.site_name)?.trim()}</span>
+                    <span>{(liveMachine.location_label || liveMachine.site_name)?.trim()}</span>
                   </span>
                 )
               )}
-              <span>Capacity: {machine.capacity || '100 kg/day'}</span>
+              {liveMachine.capacity && <span>Capacity: {liveMachine.capacity}</span>}
             </div>
           </div>
         </div>
 
-        <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3">
-          <div className="flex items-center gap-2">
-            <span
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold ${
-                opStatus === 'Running'
-                  ? 'bg-status-running-bg text-status-running-text'
-                  : opStatus === 'Halted'
-                  ? 'bg-primary-light text-status-fault-text'
-                  : opStatus === 'Idle'
-                  ? 'bg-status-idle-bg text-status-idle-text'
-                  : opStatus === 'Maintenance'
-                  ? 'bg-status-maint-bg text-status-maint-text'
-                  : 'bg-surface-hover text-foreground-muted'
-              }`}
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  opStatus === 'Running'
-                    ? 'bg-status-running-dot'
-                    : opStatus === 'Halted'
-                    ? 'bg-status-fault-dot'
-                    : opStatus === 'Idle'
-                    ? 'bg-amber-500'
-                    : opStatus === 'Maintenance'
-                    ? 'bg-blue-500'
-                    : 'bg-foreground-subtle'
-                }`}
-              />
-              {opStatus}
-            </span>
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-start sm:items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <ConnectivityBadge connectivityStatus={liveMachine.connectivity_status} size="md" />
+            <OperationalStatusBadge operationalStatus={liveMachine.operational_status} size="md" />
 
             <div className="flex items-center gap-1 text-xs text-foreground-muted font-medium bg-surface-muted px-2.5 py-1 rounded-full border border-border-default">
               <Sun className="w-3.5 h-3.5 text-status-idle-text" />
-              <span>
-                {hasTempPair
-                  ? `Inside ${insideTemp} °C · Outside ${outsideTemp} °C`
-                  : 'Telemetry not connected'}
-              </span>
+              <span>{tempSummary}</span>
             </div>
+
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleRefresh}
+              disabled={isRefreshing}
+              className="flex items-center gap-1.5 text-xs"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+            </Button>
           </div>
 
           {isOem && (
@@ -200,7 +268,7 @@ export const MachineDetailView: React.FC<MachineDetailViewProps> = ({
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => onEdit(machine)}
+                  onClick={() => onEdit(liveMachine)}
                   className="flex items-center gap-1.5 flex-1 sm:flex-none justify-center text-xs"
                 >
                   <Pencil className="w-3.5 h-3.5" />
@@ -212,7 +280,7 @@ export const MachineDetailView: React.FC<MachineDetailViewProps> = ({
                 <Button
                   variant="danger"
                   size="sm"
-                  onClick={() => onDelete(machine)}
+                  onClick={() => onDelete(liveMachine)}
                   className="flex items-center gap-1.5 flex-1 sm:flex-none justify-center text-xs"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -223,6 +291,12 @@ export const MachineDetailView: React.FC<MachineDetailViewProps> = ({
           )}
         </div>
       </div>
+
+      {refreshError && (
+        <div className="rounded-xl border border-primary-border bg-primary-light px-4 py-2.5 text-xs font-medium text-status-fault-text">
+          {refreshError}
+        </div>
+      )}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         <div className="bg-white rounded-2xl border border-border-default p-4 sm:p-5 shadow-2xs">

@@ -1,12 +1,20 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import type { User } from '../types';
-import { authApi, clearLegacyAuthStorage } from '../services/api';
+import { authApi, clearLegacyAuthStorage, type LoginResponseData } from '../services/api';
 import { AuthContext } from '../hooks';
+import { clearClientCache } from '../utils/clientCache';
 
 const isExpiryValid = (expiresAt: string | null | undefined): boolean => {
   if (!expiresAt) return false;
   const parsed = Date.parse(expiresAt);
   return Number.isFinite(parsed) && parsed > Date.now();
+};
+
+const isOnboardingComplete = (candidate: Partial<User> | null | undefined): boolean => {
+  if (!candidate) return false;
+  if (candidate.must_change_password) return false;
+  if (candidate.two_factor_setup_required && !candidate.two_factor_enabled) return false;
+  return true;
 };
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -15,6 +23,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const userRef = useRef<User | null>(null);
   const expiresAtRef = useRef<string | null>(null);
+  const lastVerifiedAtRef = useRef<number>(0);
+  const sessionGenRef = useRef<number>(0);
+  const verifyAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     userRef.current = user;
@@ -22,30 +33,55 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [user, expiresAt]);
 
   const clearSessionState = useCallback(() => {
+    sessionGenRef.current += 1;
+    verifyAbortRef.current?.abort();
+    verifyAbortRef.current = null;
     clearLegacyAuthStorage();
+    clearClientCache();
+    lastVerifiedAtRef.current = 0;
     userRef.current = null;
     expiresAtRef.current = null;
     setUser(null);
     setExpiresAt(null);
+    setIsLoading(false);
   }, []);
 
   const verifySession = useCallback(
     async (signal?: AbortSignal) => {
+      verifyAbortRef.current?.abort();
+      const controller = new AbortController();
+      verifyAbortRef.current = controller;
+      const gen = sessionGenRef.current;
+
+      const onExternalAbort = () => controller.abort();
+      signal?.addEventListener('abort', onExternalAbort, { once: true });
+
       try {
-        const me = await authApi.getMe(signal);
-        if (signal?.aborted) return;
+        const me = await authApi.getMe(controller.signal);
+        if (controller.signal.aborted || gen !== sessionGenRef.current) return;
         const { expires_at, ...userData } = me;
-        if (!isExpiryValid(expires_at)) {
+        if (!isExpiryValid(expires_at) || !isOnboardingComplete(userData)) {
           clearSessionState();
           return;
         }
+        lastVerifiedAtRef.current = Date.now();
         setUser(userData as User);
         setExpiresAt(expires_at || null);
       } catch (err: any) {
-        if (err?.name === 'AbortError' || signal?.aborted) return;
+        if (
+          err?.name === 'AbortError' ||
+          controller.signal.aborted ||
+          gen !== sessionGenRef.current
+        ) {
+          return;
+        }
         clearSessionState();
       } finally {
-        if (!signal?.aborted) {
+        signal?.removeEventListener('abort', onExternalAbort);
+        if (verifyAbortRef.current === controller) {
+          verifyAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && gen === sessionGenRef.current) {
           setIsLoading(false);
         }
       }
@@ -55,26 +91,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     const controller = new AbortController();
+    verifyAbortRef.current?.abort();
+    verifyAbortRef.current = controller;
+    const gen = sessionGenRef.current;
     clearLegacyAuthStorage();
 
     authApi
       .getMe(controller.signal)
       .then((me) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || gen !== sessionGenRef.current) return;
         const { expires_at, ...userData } = me;
-        if (!isExpiryValid(expires_at)) {
+        if (!isExpiryValid(expires_at) || !isOnboardingComplete(userData)) {
           clearSessionState();
           return;
         }
+        lastVerifiedAtRef.current = Date.now();
         setUser(userData as User);
         setExpiresAt(expires_at || null);
       })
       .catch((err: any) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (
+          err?.name === 'AbortError' ||
+          controller.signal.aborted ||
+          gen !== sessionGenRef.current
+        ) {
+          return;
+        }
         clearSessionState();
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        if (verifyAbortRef.current === controller) {
+          verifyAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && gen === sessionGenRef.current) {
           setIsLoading(false);
         }
       });
@@ -90,7 +139,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         clearSessionState();
         return;
       }
-      if (userRef.current) {
+      if (userRef.current && Date.now() - lastVerifiedAtRef.current >= 60_000) {
         verifySession();
       }
     };
@@ -99,24 +148,92 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       clearSessionState();
     };
 
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== 'foodie_auth_sync') return;
+      if (event.newValue) {
+        try {
+          const parsed = JSON.parse(event.newValue);
+          if (parsed && parsed.type === 'logout') {
+            clearSessionState();
+            return;
+          }
+        } catch {}
+      }
+      lastVerifiedAtRef.current = 0;
+      verifySession();
+    };
+
     window.addEventListener('focus', handleFocus);
     window.addEventListener('foodie:unauthorized', handleUnauthorized);
+    window.addEventListener('storage', handleStorage);
     return () => {
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('foodie:unauthorized', handleUnauthorized);
+      window.removeEventListener('storage', handleStorage);
     };
   }, [clearSessionState, verifySession]);
 
-  const login = async (email: string, password: string, rememberMe = true): Promise<boolean> => {
-    const res = await authApi.login(email, password, rememberMe);
-    if (!isExpiryValid(res.expires_at)) {
+  const setSession = useCallback(
+    async (newUser: User, newExpiresAt?: string | null) => {
+      const cleanUser: User = {
+        ...newUser,
+        must_change_password: false,
+        two_factor_setup_required: false,
+      };
+      if (!isExpiryValid(newExpiresAt)) {
+        await verifySession();
+        return;
+      }
+      sessionGenRef.current += 1;
+      lastVerifiedAtRef.current = Date.now();
+      try {
+        localStorage.setItem('foodie_auth_sync', String(Date.now()));
+      } catch {
+        // Ignore storage access errors in restricted browser contexts.
+      }
+      setUser(cleanUser);
+      setExpiresAt(newExpiresAt || null);
+      setIsLoading(false);
+    },
+    [verifySession]
+  );
+
+  const login = async (
+    email: string,
+    password: string,
+    trustDeviceToken?: string,
+    rememberMe = true
+  ): Promise<LoginResponseData> => {
+    sessionGenRef.current += 1;
+    verifyAbortRef.current?.abort();
+    verifyAbortRef.current = null;
+
+    const res = await authApi.login(email, password, trustDeviceToken, rememberMe);
+    if (res.must_change_password || res.requires_2fa || res.requires_2fa_setup) {
+      userRef.current = null;
+      expiresAtRef.current = null;
+      setUser(null);
+      setExpiresAt(null);
+      setIsLoading(false);
+      return res;
+    }
+
+    if (!res.user || !isExpiryValid(res.expires_at)) {
       clearSessionState();
       throw new Error('Authentication session did not return a valid expiration.');
+    }
+
+    sessionGenRef.current += 1;
+    lastVerifiedAtRef.current = Date.now();
+    try {
+      localStorage.setItem('foodie_auth_sync', String(Date.now()));
+    } catch {
+      // Ignore storage access errors in restricted browser contexts.
     }
     setUser(res.user);
     setExpiresAt(res.expires_at || null);
     setIsLoading(false);
-    return true;
+    return res;
   };
 
   const logout = useCallback(
@@ -128,8 +245,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         sessionStorage.removeItem('foodie_session_expired');
         sessionStorage.removeItem('foodie_expired_email');
         sessionStorage.setItem('foodie_signed_out', 'true');
+        try {
+          localStorage.removeItem('foodie_last_active_time');
+        } catch {}
       }
-      authApi.logout();
+      try {
+        localStorage.setItem('foodie_auth_sync', JSON.stringify({ type: 'logout', ts: Date.now() }));
+      } catch {
+        // Ignore storage access errors in restricted browser contexts.
+      }
+      Promise.resolve(authApi.logout()).catch(() => {});
       clearSessionState();
     },
     [clearSessionState]
@@ -141,7 +266,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const isAuthenticated = Boolean(user && isExpiryValid(expiresAt));
+  const isAuthenticated = Boolean(user && isOnboardingComplete(user) && isExpiryValid(expiresAt));
   const isLoginRoute = typeof window !== 'undefined' && window.location.pathname.includes('/login');
 
   return (
@@ -151,6 +276,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isAuthenticated,
         isLoading,
         login,
+        setSession,
         logout,
         updateUser,
       }}

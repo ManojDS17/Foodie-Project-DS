@@ -33,7 +33,7 @@ export const RemoveUserModal: React.FC<RemoveUserModalProps> = ({
             Remove {fullName} from team?
           </h3>
           <p className="text-xs text-foreground-muted mt-1.5 leading-relaxed">
-            This user will be marked as Inactive and will lose dashboard access. You can reactivate their account at any time from Edit user.
+            This user will lose dashboard access and any active machine assignments will be revoked immediately.
           </p>
         </div>
 

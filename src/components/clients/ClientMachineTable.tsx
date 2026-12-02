@@ -5,15 +5,6 @@ import type { Machine } from '../../types';
 import { RowActionMenu } from '../common/RowActionMenu';
 import { ConnectivityBadge, OperationalStatusBadge } from '../machines/MachineStatusBadges';
 
-const getModelCapacity = (model: string, capacity?: string | null): string => {
-  if (capacity && capacity.trim()) return capacity;
-  if (model.includes('1000')) return '1000 kg/day';
-  if (model.includes('500')) return '500 kg/day';
-  if (model.includes('100')) return '100 kg/day';
-  if (model.includes('25')) return '25 kg/day';
-  return '100 kg/day';
-};
-
 export interface ClientMachineTableProps {
   machines: Machine[];
   activeMachineMenuId: string | null;
@@ -77,12 +68,7 @@ export const ClientMachineTable: React.FC<ClientMachineTableProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-border-default">
-            {machines.map((m) => {
-              const isOnline = (m.connectivity_status || '').toLowerCase() === 'online';
-              const isRunning =
-                (m.operational_status || '').toLowerCase() === 'running' || isOnline;
-
-              return (
+            {machines.map((m) => (
                 <tr key={m.id} className="hover:bg-surface-muted transition-colors">
                   <td className="py-4 px-6 font-bold text-primary">
                     <button
@@ -97,7 +83,7 @@ export const ClientMachineTable: React.FC<ClientMachineTableProps> = ({
                   <td className="py-4 px-6">
                     <div className="font-bold text-foreground">{m.model}</div>
                     <div className="text-[11px] text-foreground-muted">
-                      {getModelCapacity(m.model, m.capacity)}
+                      {m.capacity?.trim() || '—'}
                     </div>
                   </td>
 
@@ -110,7 +96,7 @@ export const ClientMachineTable: React.FC<ClientMachineTableProps> = ({
                   </td>
 
                   <td className="py-4 px-6">
-                    <OperationalStatusBadge operationalStatus={isRunning ? 'Running' : 'Idle'} />
+                    <OperationalStatusBadge operationalStatus={m.operational_status} />
                   </td>
 
                   <td className="py-4 px-6">
@@ -163,8 +149,7 @@ export const ClientMachineTable: React.FC<ClientMachineTableProps> = ({
                     </RowActionMenu>
                   </td>
                 </tr>
-              );
-            })}
+            ))}
           </tbody>
         </table>
       </div>

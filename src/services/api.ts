@@ -8,6 +8,9 @@ import type {
   DashboardStats,
   OperatorMachineAssignment,
   OperatorMachineAssignmentCreateData,
+  AppSettings,
+  SettingsUpdatePayload,
+  EffectiveTimeoutResponse,
 } from '../types';
 
 const getApiBaseUrl = (): string => {
@@ -21,6 +24,8 @@ export function clearLegacyAuthStorage(): void {
     localStorage.removeItem('foodie_jwt_token_v1');
     localStorage.removeItem('foodie_auth_user_v4');
     localStorage.removeItem('foodie_auth_user');
+    sessionStorage.removeItem('foodie_jwt_token_v1');
+    sessionStorage.removeItem('foodie_auth_user_v4');
   } catch {}
 }
 
@@ -36,6 +41,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   try {
     response = await fetch(primaryUrl, {
       ...options,
+      cache: options.cache ?? 'no-store',
       credentials: 'include',
       headers,
     });
@@ -49,6 +55,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
       try {
         response = await fetch(fallbackUrl, {
           ...options,
+          cache: options.cache ?? 'no-store',
           credentials: 'include',
           headers,
         });
@@ -78,6 +85,16 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     if (response.status === 401 && !endpoint.includes('/auth/login')) {
       clearLegacyAuthStorage();
       if (typeof window !== 'undefined') {
+        try {
+          const detailText = typeof data?.detail === 'string' ? data.detail.toLowerCase() : '';
+          if (detailText.includes('inactivity') || detailText.includes('expired')) {
+            sessionStorage.setItem('foodie_session_expired', 'true');
+            sessionStorage.removeItem('foodie_signed_out');
+            if (!window.location.pathname.includes('/login')) {
+              sessionStorage.setItem('foodie_redirect_after_login', window.location.pathname + window.location.search);
+            }
+          }
+        } catch {}
         window.dispatchEvent(new CustomEvent('foodie:unauthorized'));
         if (!endpoint.includes('/auth/me') && !endpoint.includes('/auth/logout') && !window.location.pathname.includes('/login')) {
           const isExpired = sessionStorage.getItem('foodie_session_expired') === 'true';
@@ -143,16 +160,73 @@ const buildListQueryString = (params?: ListQueryParams): string => {
 // ----------------------------------------------------------------------------
 // AUTHENTICATION API (JWT Based)
 // ----------------------------------------------------------------------------
+export interface LoginResponseData {
+  token?: string | null;
+  user?: User | null;
+  expires_at?: string | null;
+  must_change_password: boolean;
+  requires_2fa: boolean;
+  requires_2fa_setup?: boolean;
+  temp_token?: string | null;
+  device_trust_token?: string | null;
+}
+
+export interface SetInitialPasswordResponse {
+  success: boolean;
+  token?: string | null;
+  expires_at?: string | null;
+  requires_2fa?: boolean;
+  requires_2fa_setup?: boolean;
+  temp_token?: string | null;
+  message: string;
+}
+
 export const authApi = {
   login: async (
     email: string,
     password: string,
-    remember_me = true
-  ): Promise<{ user: User; expires_at?: string | null }> => {
+    trust_device_token?: string,
+    remember_me: boolean = true
+  ): Promise<LoginResponseData> => {
     clearLegacyAuthStorage();
-    return request<{ user: User; expires_at?: string | null }>('/auth/login', {
+    return request<LoginResponseData>('/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ email, password, remember_me }),
+      body: JSON.stringify({ email, password, trust_device_token, remember_me }),
+    });
+  },
+
+  setInitialPassword: async (
+    new_password: string,
+    confirm_password: string
+  ): Promise<SetInitialPasswordResponse> => {
+    return request<SetInitialPasswordResponse>('/auth/set-initial-password', {
+      method: 'POST',
+      body: JSON.stringify({ new_password, confirm_password }),
+    });
+  },
+
+  get2FASetup: async (): Promise<{ secret_key: string; qr_code: string }> => {
+    return request<{ secret_key: string; qr_code: string }>('/auth/2fa/setup', {
+      method: 'GET',
+    });
+  },
+
+  verify2FASetup: async (code: string): Promise<{ success: boolean; message: string; device_trust_token?: string | null }> => {
+    return request<{ success: boolean; message: string; device_trust_token?: string | null }>('/auth/2fa/verify-setup', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+  },
+
+  verify2FALogin: async (
+    temp_token: string,
+    code: string,
+    trust_device: boolean = false
+  ): Promise<LoginResponseData> => {
+    clearLegacyAuthStorage();
+    return request<LoginResponseData>('/auth/2fa/verify-login', {
+      method: 'POST',
+      body: JSON.stringify({ temp_token, code, trust_device }),
     });
   },
 
@@ -160,7 +234,13 @@ export const authApi = {
     return request<User & { expires_at?: string | null }>('/auth/me', { signal });
   },
 
-  forgotPassword: async (email: string): Promise<{ success: boolean; message: string; expires_in_minutes: number }> => {
+  heartbeat: async (): Promise<{ ok: boolean; effective_timeout_minutes: number }> => {
+    return request<{ ok: boolean; effective_timeout_minutes: number }>('/auth/heartbeat', {
+      method: 'POST',
+    });
+  },
+
+  forgotPassword: async (email: string): Promise<{ success: boolean; message: string; expires_in_minutes: number; reset_url?: string }> => {
     return request('/auth/forgot-password', {
       method: 'POST',
       body: JSON.stringify({ email }),
@@ -186,6 +266,7 @@ export const authApi = {
     try {
       await request<any>('/auth/logout', {
         method: 'POST',
+        keepalive: true,
       });
     } catch {
       // Ignored if offline or cookie already expired
@@ -331,8 +412,8 @@ export const machinesApi = {
     return await request<MachineModel[]>('/machines/models');
   },
 
-  getById: async (id: string): Promise<Machine> => {
-    return await request<Machine>(`/machines/${id}`);
+  getById: async (id: string, signal?: AbortSignal): Promise<Machine> => {
+    return await request<Machine>(`/machines/${id}`, { signal });
   },
 
   create: async (machineData: any): Promise<Machine> => {
@@ -682,5 +763,22 @@ export const getUserInitials = (
     return email.slice(0, 2).toUpperCase();
   }
   return 'U';
+};
+
+export const settingsApi = {
+  get: async (): Promise<AppSettings> => {
+    return await request<AppSettings>('/settings');
+  },
+
+  update: async (data: SettingsUpdatePayload): Promise<AppSettings> => {
+    return await request<AppSettings>('/settings', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  },
+
+  getEffectiveTimeout: async (): Promise<EffectiveTimeoutResponse> => {
+    return await request<EffectiveTimeoutResponse>('/settings/effective-timeout');
+  },
 };
 

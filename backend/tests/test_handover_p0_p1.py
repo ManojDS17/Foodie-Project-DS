@@ -1,7 +1,8 @@
+import os
 import secrets
 import unittest
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -15,6 +16,17 @@ from backend.main import app
 class HandoverP0P1Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        protected = ("foodie_prod", "prod", "production")
+        env_db_name = os.getenv("DB_NAME", "").strip().lower()
+        bound_db_name = getattr(db, "DB_NAME", "").strip().lower()
+        pool_dsn = getattr(getattr(db, "pool", None), "_kwargs", {}).get("dbname", "").strip().lower()
+        if any(name in protected for name in (env_db_name, bound_db_name, pool_dsn)):
+            raise RuntimeError(
+                f"Refusing to run mutating test suite against protected database (env='{env_db_name}', pool='{bound_db_name or pool_dsn}')."
+            )
+        cls._tel_env_patch = patch.dict(os.environ, {"TELEMETRY_DB_HOST": ""})
+        cls._tel_env_patch.start()
+        cls.addClassCleanup(cls._tel_env_patch.stop)
         cls.suffix = secrets.token_hex(4)
         cls.client = TestClient(app)
         cls.pwd = "StrongPass#12345!"
@@ -137,6 +149,16 @@ class HandoverP0P1Tests(unittest.TestCase):
         self.client.cookies.clear()
 
     def _auth_headers(self, user_id: str, email: str, role: str, org_id: str | None) -> dict[str, str]:
+        with db.get_db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                INSERT INTO user_sessions (user_id, token_version, expires_at)
+                VALUES (%s, 1, CURRENT_TIMESTAMP + INTERVAL '24 hours')
+                RETURNING id;
+                """,
+                (user_id,),
+            )
+            sid = str(cur.fetchone()[0])
         token = create_access_token(
             {
                 "id": user_id,
@@ -146,6 +168,7 @@ class HandoverP0P1Tests(unittest.TestCase):
                 "last_name": "User",
                 "organization_id": org_id,
                 "token_version": 1,
+                "sid": sid,
             }
         )
         return {"Authorization": f"Bearer {token}"}
@@ -550,6 +573,167 @@ class HandoverP0P1Tests(unittest.TestCase):
                     cur.execute("DELETE FROM machine_assign_to_operators WHERE machine_id = %s;", (temp_mach_id,))
                     cur.execute("DELETE FROM machine_leases WHERE machine_id = %s;", (temp_mach_id,))
                     cur.execute("DELETE FROM machines WHERE id = %s;", (temp_mach_id,))
+
+    def test_live_plc_energy_health_telemetry_mapping_and_age(self):
+        from backend.services.telemetry_service import (
+            build_live_dashboard_overlays,
+            fetch_machine_telemetry_snapshot,
+        )
+
+        ref_now = datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc)
+        machines = [
+            {
+                "id": "m-online",
+                "machine_code": "C001",
+                "serial_number": "C001",
+                "organization_id": "org-1",
+                "company_name": "Green Valley Foods",
+                "org_timezone": "Australia/Adelaide",
+                "connectivity_status": "Offline",
+                "operational_status": "Idle",
+            },
+            {
+                "id": "m-stale",
+                "machine_code": "C002",
+                "serial_number": "C002",
+                "organization_id": "org-1",
+                "company_name": "Green Valley Foods",
+                "org_timezone": "Australia/Adelaide",
+                "connectivity_status": "Offline",
+                "operational_status": "Idle",
+            },
+            {
+                "id": "m-offline",
+                "machine_code": "C003",
+                "serial_number": "C003",
+                "organization_id": "org-2",
+                "company_name": "Allen Mines",
+                "org_timezone": None,
+                "connectivity_status": "Offline",
+                "operational_status": "Idle",
+            },
+        ]
+
+        class FakeLiveCursor:
+            def __init__(self):
+                self.description = []
+                self._one = None
+                self._all = []
+
+            def execute(self, sql, _params=None):
+                norm = " ".join(sql.split())
+                if "SELECT to_regclass('public.plc_telemetry')" in norm:
+                    self._one = [
+                        "public.plc_telemetry",
+                        "public.energy_telemetry",
+                        "public.device_health",
+                    ]
+                elif "to_regclass('public.organizations') IS NOT NULL" in norm:
+                    self._one = [True, True]
+                elif "SELECT to_regclass(%s)" in norm:
+                    name = _params[0] if _params else ""
+                    exists = name in (
+                        "public.plc_telemetry",
+                        "public.energy_telemetry",
+                        "public.device_health",
+                        "public.organizations",
+                    )
+                    self._one = [name if exists else None]
+                elif "information_schema.columns" in norm:
+                    self._one = [1]
+                elif "FROM public.plc_telemetry" in norm:
+                    self.description = [
+                        ("machine_key",), ("ts_utc",), ("site_id",),
+                        ("tank_inside_temp_c",), ("tank_outside_temp_c",), ("ip_humidity_sensor",),
+                        ("alarm_door_open",), ("gear_fwd",), ("gear_rev",),
+                        ("blower_on",), ("heater_bank_on",), ("auto_manual_status",),
+                        ("alarm_main_trip",), ("alarm_blower_trip",), ("alarm_overheat",),
+                        ("alarm_emg_on",), ("ip_gear_motor_trip",), ("ip_blower_motor_trip",),
+                        ("ip_emg_switch_trip",),
+                    ]
+                    self._all = [
+                        (
+                            "C001", ref_now - timedelta(seconds=30), "CL-0001",
+                            24.0, 22.0, 0,
+                            0, 0, 0,
+                            0, 0, 1,
+                            0, 0, 0,
+                            1, 0, 0,
+                            1,
+                        ),
+                        (
+                            "C002", ref_now - timedelta(minutes=12), "CL-0001",
+                            35.5, 21.0, 40,
+                            0, 1, 0,
+                            1, 0, 1,
+                            0, 0, 0,
+                            0, 0, 0,
+                            0,
+                        ),
+                    ]
+                elif "FROM public.energy_telemetry" in norm:
+                    self.description = [
+                        ("machine_key",), ("ts_utc",), ("site_id",),
+                        ("kwh_today",), ("kwh_pos_tot",), ("w_dmd_peak",), ("w_sys",),
+                    ]
+                    self._all = [
+                        ("C001", ref_now - timedelta(seconds=20), "CL-0001", 0.0, 5.1, 120.0, 9.0),
+                        ("C002", ref_now - timedelta(minutes=12), "CL-0001", 4.25, 19.4, 2400.0, 850.0),
+                    ]
+                elif "FROM public.device_health" in norm:
+                    self.description = [
+                        ("machine_key",), ("ts_utc",), ("received_at",),
+                        ("site_id",), ("status",), ("cpu_temp_c",),
+                    ]
+                    self._all = [
+                        ("C001", ref_now - timedelta(seconds=25), ref_now, "CL-0001", "healthy", 48.5),
+                    ]
+                elif "FROM public.organizations" in norm:
+                    self._all = [("CL-0001", "Australia/Adelaide")]
+                else:
+                    self._all = []
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return self._all
+
+        snaps, active = fetch_machine_telemetry_snapshot(FakeLiveCursor(), machines, now_utc=ref_now)
+        self.assertTrue(active)
+
+        s1 = snaps["m-online"]
+        self.assertEqual(s1["connectivity_status"], "Online")
+        self.assertEqual(s1["operational_status"], "Halted")
+        self.assertEqual(s1["open_faults"], 2)
+        self.assertEqual(s1["telemetry"]["inside_temp"], 24.0)
+        self.assertEqual(s1["telemetry"]["outside_temp"], 22.0)
+        self.assertEqual(s1["telemetry"]["energy_used_today"], 0.0)
+        self.assertEqual(s1["telemetry"]["peak_demand"], 0.12)
+        self.assertFalse(s1["telemetry"]["system_healthy"])
+        self.assertIsNone(s1["telemetry"]["waste_intake_kg"])
+        self.assertIsNone(s1["telemetry"]["compost_produced_kg"])
+
+        s2 = snaps["m-stale"]
+        self.assertEqual(s2["connectivity_status"], "Stale")
+        self.assertEqual(s2["operational_status"], "Running")
+        self.assertTrue(s2["telemetry"]["motor_on"])
+        self.assertTrue(s2["telemetry"]["blower_on"])
+        self.assertEqual(s2["telemetry"]["energy_used_today"], 4.25)
+
+        s3 = snaps["m-offline"]
+        self.assertEqual(s3["connectivity_status"], "Offline")
+        self.assertIsNone(s3["telemetry"])
+
+        online_cnt, offline_cnt, attention, fault_alerts, fault_clients = build_live_dashboard_overlays(machines, snaps)
+        self.assertEqual(online_cnt, 1)
+        self.assertEqual(offline_cnt, 2)
+        self.assertEqual(fault_alerts, 1)
+        self.assertEqual(fault_clients, 1)
+        self.assertEqual(len(attention), 3)
+        self.assertEqual(attention[0]["status"], "Halted")
+        self.assertEqual(attention[1]["status"], "Stale")
+        self.assertEqual(attention[2]["status"], "Offline")
 
 
 if __name__ == "__main__":

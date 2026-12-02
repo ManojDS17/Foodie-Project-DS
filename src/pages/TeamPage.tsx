@@ -128,11 +128,13 @@ export const TeamPage: React.FC = () => {
 
   const handleConfirmRemove = async () => {
     if (!removingUser) return;
+    const removedId = removingUser.id;
     try {
       setIsDeletingUser(true);
-      await usersApi.update(removingUser.id, { is_active: false });
-      setToast({ message: 'User marked as inactive.', type: 'success' });
+      await usersApi.delete(removedId);
+      setToast({ message: 'User removed from team.', type: 'success' });
       setRemovingUser(null);
+      setViewingUser((curr) => (curr && curr.id === removedId ? null : curr));
       fetchUsers(true);
     } catch (err: any) {
       setToast({ message: err.message || 'Failed to remove user.', type: 'error' });

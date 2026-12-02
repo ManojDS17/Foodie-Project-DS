@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   LayoutGrid,
@@ -6,18 +6,19 @@ import {
   Bell,
   Leaf,
   Cpu,
-  RefreshCw,
   Eye,
   ArrowRight,
 } from 'lucide-react';
 import { MetricCard, TelemetryMetricCard } from '../common/MetricCard';
+import { ListSkeletonRows } from '../common/Skeleton';
 import { FleetEnergyChart, DashboardSidePanels } from './FleetEnergyChart';
-import { StatusBadge } from '../common/StatusBadge';
 import { LoadErrorBanner } from '../common/Toast';
 import { MachineDetailView } from '../machines/MachineDetailView';
+import { OperationalStatusBadge } from '../machines/MachineStatusBadges';
 import { RowActionMenu } from '../common/RowActionMenu';
 import { useAuth, useSilentRefresh } from '../../hooks';
 import { dashboardApi, machinesApi, formatMachineLocation } from '../../services/api';
+import { getCachedValue, setCachedValue } from '../../utils/clientCache';
 import type { Machine, DashboardStats } from '../../types';
 
 const sortDashboardMachines = (machineList: Machine[]): Machine[] =>
@@ -41,55 +42,94 @@ export const ClientDashboardView: React.FC = () => {
   const { user } = useAuth();
   const isOperator = user?.role === 'OPERATOR';
 
-  // State
-  const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(null);
-  const [machines, setMachines] = useState<Machine[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const cacheKey = `client-dashboard:${user?.id || ''}:${user?.organization_id || ''}:${user?.role || ''}`;
+  const initialCachedBundle = user?.id
+    ? getCachedValue<{ stats: DashboardStats; machineList: Machine[] }>(cacheKey)
+    : undefined;
+
+  const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(
+    () => initialCachedBundle?.stats ?? null
+  );
+  const [machines, setMachines] = useState<Machine[]>(
+    () => initialCachedBundle?.machineList ?? []
+  );
+  const [isLoading, setIsLoading] = useState(() => !initialCachedBundle);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedMachine, setSelectedMachine] = useState<Machine | null>(null);
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
+  const hasLoadedRef = useRef(Boolean(initialCachedBundle));
+  const scopeGenRef = useRef(0);
+  const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
 
-  const loadDashboard = async (signal?: AbortSignal) => {
+  if (cacheKey !== prevCacheKey) {
+    setPrevCacheKey(cacheKey);
+    const nextCached = user?.id
+      ? getCachedValue<{ stats: DashboardStats; machineList: Machine[] }>(cacheKey)
+      : undefined;
+    setDashboardStats(nextCached?.stats ?? null);
+    setMachines(nextCached?.machineList ?? []);
+    setSelectedMachine(null);
+    setActiveMenuId(null);
+    setIsLoading(!nextCached);
+    setLoadError(null);
+  }
+
+  const loadDashboard = useCallback(async (signal?: AbortSignal, silent = false): Promise<boolean> => {
+    const reqGen = ++scopeGenRef.current;
     try {
-      const { stats, machineList } = await fetchClientDashboardBundle(signal);
-      if (signal?.aborted) return;
-      setDashboardStats(stats);
-      setMachines(machineList);
+      const bundle = await fetchClientDashboardBundle(signal);
+      if (signal?.aborted || reqGen !== scopeGenRef.current) return false;
+      hasLoadedRef.current = true;
+      setCachedValue(cacheKey, bundle);
+      setDashboardStats(bundle.stats);
+      setMachines(bundle.machineList);
       setLoadError(null);
+      return true;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted) return;
+      if (err?.name === 'AbortError' || signal?.aborted || reqGen !== scopeGenRef.current) return false;
       console.error('Error fetching client dashboard data:', err);
-      setLoadError(err?.message || 'Unable to load dashboard equipment data. Please try again.');
+      if (!silent || !hasLoadedRef.current) {
+        setLoadError(err?.message || 'Unable to load dashboard equipment data. Please try again.');
+      }
+      return false;
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && reqGen === scopeGenRef.current) {
         setIsLoading(false);
       }
     }
-  };
+  }, [cacheKey]);
 
   useEffect(() => {
+    hasLoadedRef.current = Boolean(
+      user?.id && getCachedValue<{ stats: DashboardStats; machineList: Machine[] }>(cacheKey)
+    );
+    const reqGen = ++scopeGenRef.current;
     const controller = new AbortController();
     fetchClientDashboardBundle(controller.signal)
-      .then(({ stats, machineList }) => {
-        if (controller.signal.aborted) return;
-        setDashboardStats(stats);
-        setMachines(machineList);
+      .then((bundle) => {
+        if (controller.signal.aborted || reqGen !== scopeGenRef.current) return;
+        hasLoadedRef.current = true;
+        setCachedValue(cacheKey, bundle);
+        setDashboardStats(bundle.stats);
+        setMachines(bundle.machineList);
         setLoadError(null);
       })
       .catch((err: any) => {
-        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (err?.name === 'AbortError' || controller.signal.aborted || reqGen !== scopeGenRef.current) return;
         console.error('Error fetching client dashboard data:', err);
-        setLoadError(err?.message || 'Unable to load dashboard equipment data. Please try again.');
+        if (!hasLoadedRef.current) {
+          setLoadError(err?.message || 'Unable to load dashboard equipment data. Please try again.');
+        }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setIsLoading(false);
+        if (!controller.signal.aborted && reqGen === scopeGenRef.current) setIsLoading(false);
       });
     return () => controller.abort();
-  }, []);
+  }, [cacheKey, user?.id]);
 
-  useSilentRefresh((signal) => loadDashboard(signal), {
+  useSilentRefresh((signal) => loadDashboard(signal, true), {
     intervalMs: 12000,
-    enabled: !selectedMachine,
+    enabled: !isLoading && !selectedMachine,
   });
 
   const handleRetryLoad = () => {
@@ -149,6 +189,7 @@ export const ClientDashboardView: React.FC = () => {
         <MetricCard
           id="client-metric-machines"
           title="Machines"
+          isLoading={isLoading && !dashboardStats}
           value={totalMachines}
           subtitle={`${runningMachines} running · ${idleMachines} idle · ${haltedMachines} halted`}
           icon={LayoutGrid}
@@ -159,6 +200,7 @@ export const ClientDashboardView: React.FC = () => {
           id="client-metric-energy"
           title="Energy consumed"
           telemetryConnected={dashboardStats?.telemetry_connected}
+          isLoading={isLoading && !dashboardStats}
           value={dashboardStats?.energy_consumed_today_kwh}
           unit="kWh"
           connectedSubtitle="Today, my machines"
@@ -168,6 +210,7 @@ export const ClientDashboardView: React.FC = () => {
         <MetricCard
           id="client-metric-alerts"
           title="Open alerts"
+          isLoading={isLoading && !dashboardStats}
           value={openAlerts}
           valueColor="text-primary"
           subtitle={openAlerts > 0 ? 'Active fleet alerts' : 'No active alerts reported'}
@@ -180,6 +223,7 @@ export const ClientDashboardView: React.FC = () => {
           id="client-metric-output"
           title="Output produced"
           telemetryConnected={dashboardStats?.telemetry_connected}
+          isLoading={isLoading && !dashboardStats}
           value={dashboardStats?.compost_produced_today_kg}
           unit="kg"
           connectedSubtitle="Today, my machines"
@@ -193,7 +237,7 @@ export const ClientDashboardView: React.FC = () => {
         {/* Left Column (8 cols): Energy Chart & Assigned Machines */}
         <div className="lg:col-span-8 flex flex-col gap-5">
           {/* 1. Live Energy Usage Chart */}
-          <FleetEnergyChart data={dashboardStats?.energy_history_14d || []} />
+          <FleetEnergyChart data={dashboardStats?.energy_history_14d || []} isLoading={isLoading && !dashboardStats} />
 
           {/* 2. Machines Main Card */}
           <div className="bg-white rounded-xl border border-border-subtle p-3.5 sm:p-5 shadow-xs">
@@ -212,10 +256,7 @@ export const ClientDashboardView: React.FC = () => {
             </div>
 
             {isLoading ? (
-              <div className="py-8 text-center text-foreground-dim text-xs flex items-center justify-center gap-2">
-                <RefreshCw className="w-4 h-4 animate-spin text-primary" />
-                <span>Loading assigned equipment...</span>
-              </div>
+              <ListSkeletonRows rows={3} />
             ) : machines.length === 0 ? (
               <div className="py-10 text-center text-xs">
                 <div className="w-10 h-10 rounded-full bg-slate-100 flex items-center justify-center mx-auto mb-2 text-foreground-dim">
@@ -231,7 +272,6 @@ export const ClientDashboardView: React.FC = () => {
                 {/* Mobile View: Dedicated Equipment Cards (< md) */}
                 <div className="md:hidden divide-y divide-surface-hover mt-1">
                   {machines.map((m) => {
-                    const opStatus = m.operational_status || 'Idle';
                     const batches = (m as any).total_batches ?? '—';
 
                     return (
@@ -254,18 +294,7 @@ export const ClientDashboardView: React.FC = () => {
                           </div>
 
                           <div className="flex items-center gap-2">
-                            <StatusBadge
-                              status={
-                                opStatus === 'Running'
-                                  ? 'running'
-                                  : opStatus === 'Idle'
-                                  ? 'idle'
-                                  : 'danger'
-                              }
-                              label={opStatus}
-                              size="sm"
-                              bordered
-                            />
+                            <OperationalStatusBadge operationalStatus={m.operational_status} />
                             <RowActionMenu
                               isOpen={activeMenuId === `mob-${m.id}`}
                               onToggle={() =>
@@ -318,7 +347,6 @@ export const ClientDashboardView: React.FC = () => {
                     </thead>
                     <tbody className="divide-y divide-surface-hover">
                       {machines.map((m) => {
-                        const opStatus = m.operational_status || 'Idle';
                         const batches = (m as any).total_batches ?? '—';
 
                         return (
@@ -348,18 +376,7 @@ export const ClientDashboardView: React.FC = () => {
                               {formatMachineLocation(m)}
                             </td>
                             <td className="py-2.5 px-3">
-                              <StatusBadge
-                                status={
-                                  opStatus === 'Running'
-                                    ? 'running'
-                                    : opStatus === 'Idle'
-                                    ? 'idle'
-                                    : 'danger'
-                                }
-                                label={opStatus}
-                                size="sm"
-                                bordered
-                              />
+                              <OperationalStatusBadge operationalStatus={m.operational_status} />
                             </td>
                             <td className="py-2.5 px-3 text-center">
                               <div className="flex items-center justify-center">
@@ -400,6 +417,7 @@ export const ClientDashboardView: React.FC = () => {
         {/* Right Column (4 cols): Attention Items & Maintenance Card */}
         <DashboardSidePanels
           totalMachines={totalMachines}
+          isLoading={isLoading && !dashboardStats}
           attentionMachines={attentionMachines}
           upcomingMaintenance={upcomingMaintenance}
           showClientInSubtitle={false}

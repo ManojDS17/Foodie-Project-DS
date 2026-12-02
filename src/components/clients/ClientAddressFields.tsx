@@ -170,6 +170,7 @@ export const ClientAddressFields: React.FC<ClientAddressFieldsProps> = ({
           value={website}
           onChange={(e) => onWebsiteChange(e.target.value)}
           placeholder="e.g. https://company.com"
+          maxLength={200}
           className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs font-medium"
         />
       </div>
@@ -184,6 +185,7 @@ export const ClientAddressFields: React.FC<ClientAddressFieldsProps> = ({
             value={billingAddress}
             onChange={(e) => onBillingAddressChange(e.target.value)}
             placeholder="e.g. Railway Ave, Mount Isa QLD 4825"
+            maxLength={250}
             className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs"
             required
           />
@@ -198,6 +200,7 @@ export const ClientAddressFields: React.FC<ClientAddressFieldsProps> = ({
             value={shippingAddress}
             onChange={(e) => onShippingAddressChange(e.target.value)}
             placeholder="Leave blank or write 'Same as billing'"
+            maxLength={250}
             className="w-full px-3.5 py-2.5 rounded-xl border border-border-strong bg-white text-foreground focus:outline-none focus:border-foreground text-xs"
           />
         </div>

@@ -9,7 +9,13 @@ from ..database import (
     sync_active_machines_for_operator,
 )
 from ..schemas import UserCreate, UserUpdate, UserResponse
-from ..auth import get_password_hash, get_current_user, hash_reset_token
+from ..auth import (
+    get_current_user,
+    get_password_hash,
+    hash_reset_token,
+    invalidate_user_auth_cache,
+    revoke_all_user_sessions,
+)
 from ..email_service import (
     dispatch_email_in_background,
     send_operator_welcome_email,
@@ -62,21 +68,22 @@ def get_all_users(
     where_sql = " AND ".join(where_clauses)
 
     with get_db_cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT COUNT(*)
-            FROM users u
-            LEFT JOIN organizations o ON u.organization_id = o.id
-            WHERE {where_sql};
-            """,
-            tuple(params),
-        )
-        total_count = cur.fetchone()[0]
-        response.headers["X-Total-Count"] = str(total_count)
+        total_count: Optional[int] = None
+        if limit is not None or skip > 0:
+            cur.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM users u
+                LEFT JOIN organizations o ON u.organization_id = o.id
+                WHERE {where_sql};
+                """,
+                tuple(params),
+            )
+            total_count = cur.fetchone()[0]
 
         query = f"""
             SELECT u.id, u.organization_id, u.email, u.first_name, u.last_name, u.role, u.phone_number,
-                   u.is_active, u.last_login_at, u.created_at, u.updated_at, u.created_by, u.updated_by, u.deleted_by,
+                   u.is_active, u.two_factor_enabled, u.two_factor_setup_required, u.last_login_at, u.created_at, u.updated_at, u.created_by, u.updated_by, u.deleted_by,
                    o.company_name, o.client_code,
                    TRIM(CONCAT(cb.first_name, ' ', COALESCE(cb.last_name, ''))) as created_by_name
             FROM users u
@@ -96,6 +103,7 @@ def get_all_users(
 
         cur.execute(query, tuple(query_params))
         rows = cur.fetchall()
+        response.headers["X-Total-Count"] = str(total_count if total_count is not None else len(rows))
         cols = [desc[0] for desc in cur.description]
         results = []
         for r in rows:
@@ -127,7 +135,7 @@ def get_user_by_id(user_id: str, current_user: dict = Depends(get_current_user))
     with get_db_cursor() as cur:
         cur.execute("""
             SELECT u.id, u.organization_id, u.email, u.first_name, u.last_name, u.role, u.phone_number,
-                   u.is_active, u.last_login_at, u.created_at, u.updated_at, u.created_by, u.updated_by, u.deleted_by,
+                   u.is_active, u.two_factor_enabled, u.last_login_at, u.created_at, u.updated_at, u.created_by, u.updated_by, u.deleted_by,
                    o.company_name, o.client_code,
                    TRIM(CONCAT(cb.first_name, ' ', COALESCE(cb.last_name, ''))) as created_by_name
             FROM users u
@@ -326,10 +334,10 @@ def create_user(payload: UserCreate, background_tasks: BackgroundTasks, current_
             cur.execute("""
                 INSERT INTO users (
                     organization_id, email, password_hash, first_name, last_name, role, phone_number, is_active,
-                    reset_token, reset_token_expires_at, created_by
+                    must_change_password, reset_token, reset_token_expires_at, created_by
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, true, %s, %s, %s)
-                RETURNING id, organization_id, email, first_name, last_name, role, phone_number, is_active, last_login_at, created_at, updated_at, created_by, updated_by, deleted_by;
+                VALUES (%s, %s, %s, %s, %s, %s, %s, true, true, %s, %s, %s)
+                RETURNING id, organization_id, email, first_name, last_name, role, phone_number, is_active, must_change_password, two_factor_enabled, two_factor_setup_required, last_login_at, created_at, updated_at, created_by, updated_by, deleted_by;
             """, (
                 org_id,
                 normalized_email,
@@ -459,11 +467,22 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="Access denied: Site Administrators cannot modify Site Administrator roles."
                     )
+            elif payload.role is not None and payload.role != target_role:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: Only OEM Managers can modify user roles."
+                )
             if is_self and payload.email and payload.email.strip().lower() != target_current_email:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Access denied: Site Administrators cannot modify their own email address."
                 )
+
+        if payload.is_active is False and str(current_user.get("id")) == str(user_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Operation rejected: You cannot deactivate your currently active account."
+            )
 
         clean_email = None
         if payload.email:
@@ -491,7 +510,12 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
                     cur.execute("UPDATE organizations SET email = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s;", (clean_email, target_org_id))
 
         has_phone_update = "phone_number" in payload.model_fields_set
-        clean_phone = payload.phone_number.strip() if payload.phone_number else None
+        clean_phone = payload.phone_number.strip() if payload.phone_number and payload.phone_number.strip() else None
+        should_revoke_tokens = (
+            payload.is_active is False
+            or (clean_email is not None and clean_email != target_current_email)
+            or (payload.role is not None and payload.role != target_role)
+        )
 
         cur.execute("""
             UPDATE users
@@ -501,10 +525,11 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
                 role = COALESCE(%s, role),
                 phone_number = CASE WHEN %s IS TRUE THEN %s ELSE phone_number END,
                 is_active = COALESCE(%s, is_active),
+                token_version = CASE WHEN %s IS TRUE THEN token_version + 1 ELSE token_version END,
                 updated_by = %s,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = %s
-            RETURNING id, organization_id, email, first_name, last_name, role, phone_number, is_active, last_login_at, created_at, updated_at, created_by, updated_by, deleted_by;
+            RETURNING id, organization_id, email, first_name, last_name, role, phone_number, is_active, two_factor_enabled, two_factor_setup_required, last_login_at, created_at, updated_at, created_by, updated_by, deleted_by;
         """, (
             payload.first_name.strip() if payload.first_name else None,
             payload.last_name.strip() if payload.last_name else None,
@@ -513,6 +538,7 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
             has_phone_update,
             clean_phone,
             payload.is_active,
+            should_revoke_tokens,
             current_user.get("id"),
             valid_user_id
         ))
@@ -521,28 +547,45 @@ def update_user(user_id: str, payload: UserUpdate, current_user: dict = Depends(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
 
         cols = [desc[0] for desc in cur.description]
+        if should_revoke_tokens:
+            revoke_all_user_sessions(cur, str(valid_user_id))
         d = dict(zip(cols, row))
         d["id"] = str(d["id"])
         if d.get("organization_id"):
             d["organization_id"] = str(d["organization_id"])
         if d.get("created_by"):
             d["created_by"] = str(d["created_by"])
+            cur.execute("SELECT TRIM(CONCAT(first_name, ' ', COALESCE(last_name, ''))) FROM users WHERE id = %s;", (d["created_by"],))
+            cb_row = cur.fetchone()
+            d["created_by_name"] = cb_row[0] if cb_row and cb_row[0] else None
         if d.get("updated_by"):
             d["updated_by"] = str(d["updated_by"])
         if d.get("deleted_by"):
             d["deleted_by"] = str(d["deleted_by"])
 
+        invalidate_org_id = None
         if payload.is_active is False and d.get("role") == "SITE_ADMIN" and d.get("organization_id"):
             cur.execute("""
                 UPDATE users
                 SET is_active = FALSE,
+                    token_version = token_version + 1,
                     updated_at = CURRENT_TIMESTAMP,
                     updated_by = %s
-                WHERE organization_id = %s AND role = 'OPERATOR' AND (is_deleted IS NOT TRUE);
+                WHERE organization_id = %s AND role = 'OPERATOR' AND (is_deleted IS NOT TRUE)
+                RETURNING id;
             """, (current_user.get("id"), d["organization_id"]))
+            for op_row in cur.fetchall():
+                revoke_all_user_sessions(cur, str(op_row[0]))
+            invalidate_org_id = d["organization_id"]
 
         d["status"] = compute_user_status(d.get("is_active", True), d.get("last_login_at"))
-        return UserResponse(**d)
+        user_response = UserResponse(**d)
+
+    if invalidate_org_id:
+        invalidate_user_auth_cache(organization_id=invalidate_org_id)
+    else:
+        invalidate_user_auth_cache(user_id=valid_user_id)
+    return user_response
 
 @router.delete("/{user_id}")
 def delete_user(user_id: str, current_user: dict = Depends(get_current_user)):
@@ -585,10 +628,25 @@ def delete_user(user_id: str, current_user: dict = Depends(get_current_user)):
             SET is_deleted = TRUE,
                 deleted_at = CURRENT_TIMESTAMP,
                 deleted_by = %s,
-                is_active = FALSE
+                is_active = FALSE,
+                token_version = token_version + 1
             WHERE id = %s AND is_deleted IS NOT TRUE
             RETURNING id, email, first_name, last_name;
         """, (current_user.get("id"), valid_user_id))
         row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+        cur.execute("""
+            UPDATE machine_assign_to_operators
+            SET status = 'Revoked',
+                revoked_at = CURRENT_TIMESTAMP,
+                revoked_by = %s,
+                updated_by = %s,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE operator_id = %s AND status = 'Active';
+        """, (current_user.get("id"), current_user.get("id"), valid_user_id))
+        revoke_all_user_sessions(cur, str(valid_user_id))
+        deleted_response = {"message": "User removed successfully.", "id": str(row[0]), "email": row[1]}
 
-        return {"message": "User removed successfully.", "id": str(row[0]), "email": row[1]}
+    invalidate_user_auth_cache(user_id=valid_user_id)
+    return deleted_response

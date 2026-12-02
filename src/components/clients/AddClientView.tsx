@@ -15,8 +15,8 @@ import {
   isValidABN,
   validatePasswordPolicy,
   calculateOneYearLeaseEndDate,
-  getTodayIsoDate,
 } from '../../services/api';
+import { getLocalTodayISO, validateWebsiteUrl } from '../../utils/validators';
 import { Button } from '../common/ui';
 import type { Organization, Machine, User } from '../../types';
 import { AssignMachinesSection, type AssignMachineRow } from './AssignMachinesSection';
@@ -73,7 +73,7 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
 
   const [clientCode, setClientCode] = useState('');
   const [companyName, setCompanyName] = useState('');
-  const [onboardingDate, setOnboardingDate] = useState(() => getTodayIsoDate());
+  const [onboardingDate, setOnboardingDate] = useState(() => getLocalTodayISO());
   const [businessType, setBusinessType] = useState<string>('');
   const [taxId, setTaxId] = useState('');
   const [paymentTerms, setPaymentTerms] = useState('');
@@ -92,7 +92,7 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
   const [shippingAddress, setShippingAddress] = useState('');
 
   const [machineRows, setMachineRows] = useState<MachineRow[]>(() => {
-    const todayStr = getTodayIsoDate();
+    const todayStr = getLocalTodayISO();
     return [
       {
         machine_id: '',
@@ -163,7 +163,7 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
   }, []);
 
   const handleAddMachineRow = () => {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalTodayISO();
     setMachineRows((prev) => [
       ...prev,
       {
@@ -176,7 +176,7 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
   };
 
   const handleRemoveMachineRow = (index: number) => {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalTodayISO();
     if (machineRows.length === 1) {
       setMachineRows([
         {
@@ -261,6 +261,21 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
       setError('Please enter the billing address.');
       return;
     }
+    if (billingAddress.trim().length > 250) {
+      setError('Billing address cannot exceed 250 characters.');
+      return;
+    }
+    if (shippingAddress.trim().length > 250) {
+      setError('Shipping address cannot exceed 250 characters.');
+      return;
+    }
+    if (website.trim()) {
+      const websiteErr = validateWebsiteUrl(website);
+      if (websiteErr) {
+        setError(websiteErr);
+        return;
+      }
+    }
     if (taxId.trim()) {
       const abnDigits = taxId.replace(/\D/g, '');
       if (abnDigits.length !== 11) {
@@ -302,10 +317,15 @@ export const AddClientView: React.FC<AddClientViewProps> = ({
       return;
     }
 
+    const todayLocal = getLocalTodayISO();
     for (let i = 0; i < machineRows.length; i++) {
       const row = machineRows[i];
-      if (row.machine_id.trim() && row.lease_start_date && row.lease_end_date) {
-        if (row.lease_end_date < row.lease_start_date) {
+      if (row.machine_id.trim()) {
+        if (row.lease_start_date && row.lease_start_date < todayLocal) {
+          setError(`Row #${i + 1}: Lease start date cannot be in the past.`);
+          return;
+        }
+        if (row.lease_start_date && row.lease_end_date && row.lease_end_date < row.lease_start_date) {
           setError(`Row #${i + 1}: Lease end date cannot be earlier than lease start date.`);
           return;
         }

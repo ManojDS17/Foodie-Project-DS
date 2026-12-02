@@ -9,6 +9,7 @@ import { ProfilePage } from './pages/ProfilePage';
 import { MachinesPage } from './pages/MachinesPage';
 import { ClientsPage } from './pages/ClientsPage';
 import { TeamPage } from './pages/TeamPage';
+import { SettingsPage } from './pages/SettingsPage';
 import { PlaceholderView } from './components/common/PlaceholderView';
 import { SessionTimeoutTracker } from './components/auth/SessionTimeoutTracker';
 import { SignedOutView } from './components/auth/SignedOutView';
@@ -19,7 +20,7 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode; adminOnly?: boolean 
 }) => {
   const { user, isAuthenticated } = useAuth();
 
-  if (!isAuthenticated) {
+  if (!isAuthenticated || user?.must_change_password) {
     const isExpired = sessionStorage.getItem('foodie_session_expired') === 'true';
     const expiredEmail = sessionStorage.getItem('foodie_expired_email');
     if (isExpired) {
@@ -152,16 +153,7 @@ export const AppContent: React.FC = () => {
           path="settings"
           element={
             <ProtectedRoute>
-              {isOem ? (
-                <PlaceholderView
-                  title="OEM Workspace & System Configuration"
-                  subtitle="Manage API keys, Modbus network gateways, email relay providers, and enterprise security policies."
-                  tag="System Admin"
-                  footerText="Scheduled in the PowerTech Energy product development roadmap."
-                />
-              ) : (
-                <Navigate to="/profile" replace />
-              )}
+              <SettingsPage />
             </ProtectedRoute>
           }
         />
